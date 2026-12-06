@@ -1,0 +1,37 @@
+name: PR 200869 released updater proof
+on:
+  push:
+    branches: [proof/pr-200869-60c74570]
+permissions: {}
+concurrency:
+  group: proof-pr-200869-60c74570
+  cancel-in-progress: false
+jobs:
+  proof:
+    if: github.repository == 'roboclaw-bot/openclaw' && github.event.repository.private == false && github.event.repository.fork == true && github.actor == 'roboclaw-bot' && github.event.created && !github.event.deleted && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 135
+    steps:
+      - name: Pin host Node for the trusted Docker harness
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24.22.1"
+          package-manager-cache: false
+          token: ""
+      - name: Run the reviewed controller from this exact proof-only ref
+        shell: bash
+        env:
+          EXECUTION_ENVIRONMENT: ${{ runner.environment }}
+          WORKFLOW_REVISION: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$EXECUTION_ENVIRONMENT" = github-hosted && test "$RUNNER_OS/$RUNNER_ARCH" = Linux/X64
+          test "$GITHUB_REF" = refs/heads/proof/pr-200869-60c74570
+          test "$WORKFLOW_REVISION" = "$GITHUB_SHA"
+          git init -q controller
+          git -C controller fetch -q --no-tags --depth=1 https://github.com/roboclaw-bot/openclaw.git "$GITHUB_REF"
+          test "$(git -C controller rev-parse FETCH_HEAD)" = "$GITHUB_SHA"
+          git -C controller checkout -q --detach FETCH_HEAD
+          test "$(git -C controller ls-tree -r --name-only HEAD)" = "$(printf '%s\n' .github/workflows/pr200869-proof.yml proof/run.sh proof/verify.py)"
+          (cd controller && echo '84bfc7af1533487e1ccae8b1c2277736bb508f3d47e6d80f7be69db6e09dcc0f  proof/verify.py' | sha256sum -c -)
+          bash controller/proof/run.sh
