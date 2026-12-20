@@ -547,6 +547,7 @@ function stubPullRequestPreparation(sessionKey: string) {
       identity,
       assertCurrent,
       ownPublication: false,
+      linkedContributor: false,
       requirePublicRepositories: false,
     }),
   );

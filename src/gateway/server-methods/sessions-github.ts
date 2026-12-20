@@ -407,7 +407,6 @@ export const sessionsGitHubHandlers: GatewayRequestHandlers = {
                 operatorAuthority: admitted.authority,
                 source: source.value!,
                 idempotencyKey: params.idempotencyKey,
-                pullRequestUrl: params.pullRequestUrl,
                 policy: caller.workspacePublicationPolicy,
                 assertCurrent: () => {
                   selectedSession.readCurrent();

@@ -158,11 +158,13 @@ export async function inspectOwnGitHubPullRequest(params: {
   requester: GitHubPublicationRequesterV2;
   assertCurrent: () => void;
   published?: GitHubPublicationRow;
+  verifyLinkedContributor?: boolean;
 }): Promise<{
   result: Inspection;
   details: Awaited<ReturnType<typeof readOwnGitHubPullRequest>>["details"];
   assertCurrent: () => void;
   ownPublication: boolean;
+  linkedContributor: boolean;
   identity: Awaited<ReturnType<typeof prepareCurrentGitHubPublicationIdentity>>;
   publishedHeadCommit?: string;
   requirePublicRepositories: boolean;
@@ -206,6 +208,7 @@ export async function inspectOwnGitHubPullRequest(params: {
     ),
     assertCurrent: assertRequester,
     requireAuthorship: Boolean(params.requester.snapshot.participation),
+    verifyLinkedContributor: params.verifyLinkedContributor,
     verifyPublication: params.requester.snapshot.participation
       ? async (body, url) => {
           for (const match of body.matchAll(/<!-- openclaw-publication:([a-f0-9-]{36}) -->/gu)) {
@@ -243,6 +246,7 @@ export async function inspectOwnGitHubPullRequest(params: {
     details: inspected.details,
     assertCurrent: inspected.assertCurrent,
     ownPublication: inspected.ownPublication,
+    linkedContributor: inspected.linkedContributor,
     requirePublicRepositories: inspected.requirePublicRepositories,
     ...(inspected.ownPublication && published?.head_commit
       ? { publishedHeadCommit: published.head_commit }
@@ -269,13 +273,17 @@ export async function bindNamedGitHubPublication(params: {
     params.requester.assertCurrent();
     owner.assertCurrent();
   };
-  const inspected = await inspectOwnGitHubPullRequest({ ...params, assertCurrent });
+  const inspected = await inspectOwnGitHubPullRequest({
+    ...params,
+    assertCurrent,
+    verifyLinkedContributor: true,
+  });
   const { result: pr, identity } = inspected;
   assertExpectedSharedGitHubPublisher(
     { source: params.identity.source, ...params.identity.account },
     { source: identity.source, ...identity.account },
   );
-  if (pr.author.accountId === identity.account.accountId) {
+  if (pr.author.accountId === identity.account.accountId && !inspected.linkedContributor) {
     const actor = params.requester.snapshot.actor;
     let originalRequester = false;
     const body = typeof inspected.details.body === "string" ? inspected.details.body : "";
@@ -372,6 +380,7 @@ export async function readOwnGitHubPullRequest(params: {
   reader: ReturnType<typeof captureOwnGitHubPullRequestReader>;
   assertCurrent: () => void;
   requireAuthorship?: boolean;
+  verifyLinkedContributor?: boolean;
   verifyPublication?: (body: string, url: string) => Promise<boolean>;
 }) {
   const { host, accountIds: admittedIds, publication, operatorWrite } = params.reader;
@@ -523,24 +532,27 @@ export async function readOwnGitHubPullRequest(params: {
   let readsPrivateHead: ((repository: string) => Promise<boolean>) | undefined = operatorWrite
     ? undefined
     : (repository) => hasAccess(repository, author.id, author.login);
+  const contributorAccountId =
+    !params.requireAuthorship &&
+    (params.verifyLinkedContributor || (!operatorWrite && !ownPublication)) &&
+    linkedIds.length > 0 &&
+    !linkedIds.includes(author.id) &&
+    author.id === identity.account.accountId &&
+    head
+      ? await findGitHubPullRequestContributor({
+          read,
+          repository: baseRepository.name,
+          number: target.number,
+          headCommit: head.commit,
+          accountIds: linkedIds,
+        })
+      : undefined;
   if (!operatorWrite && !ownPublication && !linkedIds.includes(author.id)) {
     if (params.requireAuthorship) {
       throw new Error(
         "This PR is not authored by a GitHub account linked to you or your original shared publication.",
       );
     }
-    const contributorAccountId =
-      author.id === identity.account.accountId &&
-      typeof pr.head.sha === "string" &&
-      commitPattern.test(pr.head.sha)
-        ? await findGitHubPullRequestContributor({
-            read,
-            repository: baseRepository.name,
-            number: target.number,
-            headCommit: pr.head.sha,
-            accountIds: linkedIds,
-          })
-        : undefined;
     if (contributorAccountId !== undefined) {
       readsPrivateHead = (repository) => hasAccountAccess(repository, contributorAccountId);
     } else if (await canWriteBranch()) {
@@ -573,6 +585,7 @@ export async function readOwnGitHubPullRequest(params: {
     result,
     identity,
     ownPublication,
+    linkedContributor: linkedIds.includes(author.id) || contributorAccountId !== undefined,
     requirePublicRepositories: publicContinuation,
     assertCurrent,
     assertIdentityCurrent,

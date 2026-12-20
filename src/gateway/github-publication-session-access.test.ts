@@ -29,7 +29,10 @@ import { addSessionMember } from "../config/sessions/session-sharing-store.js";
 import { registerProjectRegistry } from "../projects/project-registry.js";
 import { deriveGitHubPublicationTaskId } from "../state/github-publication-requester.js";
 import { prepareUserProfileCatalog } from "../state/user-profile-list.js";
-import { ensureCanonicalUserProfileForEmail } from "../state/user-profile-writes.js";
+import {
+  ensureCanonicalUserProfileForEmail,
+  syncCanonicalGitHubIdentity,
+} from "../state/user-profile-writes.js";
 import { prepareGitHubPublicationSession } from "./github-publication-availability.js";
 import { readPublicationCommit } from "./github-publication-git.test-support.js";
 import { admitGitHubPublicationRequester } from "./github-publication-requester.js";
@@ -804,7 +807,8 @@ describe("local checkout publication", () => {
     before = await readPublicationWorktreeState(source);
 
     const other = path.join(root, "another-repository");
-    await source.git("clone", "--no-local", source.cwd, other);
+    const namedContinuation = outcome === "published";
+    await source.git("clone", "--no-local", namedContinuation ? taskCheckout : source.cwd, other);
     await source.git(
       "-C",
       other,
@@ -816,7 +820,9 @@ describe("local checkout publication", () => {
     const edit = createHostWorkspaceEditTool(resumedRoot!, { workspaceOnly: true });
     await edit.execute("next-task", {
       path: path.join(other, "artifact.txt"),
-      edits: [{ oldText: "amended\n", newText: "second task\n" }],
+      edits: [
+        { oldText: namedContinuation ? "rewritten\n" : "amended\n", newText: "second task\n" },
+      ],
     });
     await source.git("-C", other, "add", "artifact.txt");
     await source.git("-C", other, "commit", "-m", "Implement the next task");
@@ -833,11 +839,95 @@ describe("local checkout publication", () => {
           )
         : undefined;
     });
-    const nextPublication = await invoke(other, true, "another-checkout");
+    if (namedContinuation) {
+      await syncCanonicalGitHubIdentity({
+        identity: { accountId: 101, login: "contributor" },
+        authenticationAlias: { kind: "email", email: "publication-guest@example.test" },
+      });
+      const head = await source.git("-C", taskCheckout, "rev-parse", "HEAD");
+      overrideCommands((argv) =>
+        argv.includes("graphql")
+          ? commandResult(
+              JSON.stringify({
+                data: {
+                  repository: {
+                    pullRequest: {
+                      headRefOid: head,
+                      commits: {
+                        nodes: [
+                          {
+                            commit: {
+                              id: "continuation-commit",
+                              authors: {
+                                nodes: [{ user: { databaseId: 101 } }],
+                                pageInfo: { hasNextPage: false, endCursor: null },
+                              },
+                              committer: { user: { databaseId: 42 } },
+                            },
+                          },
+                        ],
+                        pageInfo: { hasNextPage: false, endCursor: null },
+                      },
+                    },
+                  },
+                },
+              }),
+            )
+          : undefined,
+      );
+      context.githubPublicationService = f.restart();
+    }
+    const nextPublication = await invoke(
+      other,
+      true,
+      "another-checkout",
+      undefined,
+      namedContinuation ? publicationTarget.url : undefined,
+    );
     expect(nextPublication, JSON.stringify(nextPublication)).toMatchObject([
       true,
       { status: "published" },
     ]);
+    if (namedContinuation) {
+      expect(nextPublication).toMatchObject([true, publicationTarget]);
+      const continuation = (await listSessionChildEntriesReadOnly(scope)).find(
+        ({ entry }) => entry.worktree?.canonicalWorkspaceDir === other,
+      )!;
+      expect(continuation.entry.worktree?.githubPullRequest).toMatchObject({
+        url: publicationTarget.url,
+        origin: "external-pr",
+      });
+      expect(
+        await source.git(
+          "-C",
+          continuation.entry.spawnedCwd!,
+          "show",
+          `${nextPublication[1].headCommit}:artifact.txt`,
+        ),
+      ).toBe("second task");
+      expect(source.effects).toEqual([
+        "push",
+        "pull_request",
+        "push",
+        "push",
+        "push",
+        "push",
+        "push",
+      ]);
+      context.githubPublicationService = f.restart();
+      expect(
+        await invoke(other, true, "another-checkout", undefined, publicationTarget.url),
+      ).toEqual(nextPublication);
+      expect(source.effects).toEqual([
+        "push",
+        "pull_request",
+        "push",
+        "push",
+        "push",
+        "push",
+        "push",
+      ]);
+    }
     expect(await listSessionChildEntriesReadOnly(scope)).toHaveLength(2);
     expect(loadSessionEntryReadOnly(scope)?.spawnedCwd).toBe(root);
     expect(await readPublicationWorktreeState(source)).toEqual(before);

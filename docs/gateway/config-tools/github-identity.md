@@ -229,19 +229,22 @@ whether this conversation had already published the PR before its first binding
 and preserves that fact through refresh and recovery. Existing bindings retain
 their continuation behavior.
 
-To update a specific PR, pass `pullRequestUrl` to `github_publish` from its
-publishing workspace (`workspacePath` when needed). OpenClaw checks the PR and
-publisher's write access, then binds an unbound shared managed worktree.
+To update a specific PR, pass `pullRequestUrl` to `github_publish` with the
+checkout containing your changes (`workspacePath` when needed). OpenClaw checks
+the PR and publisher's write access, then binds an unbound shared managed worktree.
 The URL selects no arbitrary branch, grants no access, and never creates a
 replacement for an unmatched or closed PR.
 
-Automatic binding of the selected shared publisher's PR also requires its
-publication marker to identify a retained published record for that exact PR and
-publisher, requested by your verified profile or a merged alias. Full operator
-write or linked branch-write access doesn't replace this check. Missing or
-unverifiable records block binding. Explicit `prepare_pr` and already-bound
-workspaces keep their existing rules. Before pushing, OpenClaw checks that the
-accepted workspace includes the PR's current head.
+For automatic binding of the selected shared publisher's PR, OpenClaw verifies
+either your linked GitHub contribution or the original publication's marker and
+retained record for your profile or a merged alias. Verified contributions use
+the numeric account IDs on the current PR head described above, not body credit
+or local trailers. This also works for a PR created through the managed CLI or
+continued from another checkout. Full operator write or linked branch-write
+access alone doesn't replace this ownership check. Explicit `prepare_pr`,
+participant publication and already-bound workspaces keep their existing rules.
+Before pushing, OpenClaw checks that the accepted workspace includes the PR's
+current head.
 
 To import your own existing PR into a local conversation, use `github_publish` with
 `action: "prepare_pr"` and `pullRequestUrl`. This action is offered only in

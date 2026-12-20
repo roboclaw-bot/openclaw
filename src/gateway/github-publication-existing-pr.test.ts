@@ -26,7 +26,13 @@ import { handleGatewayRequest } from "./server-methods.js";
 
 const mocks = githubPublicationTestMocks();
 
-async function fixture(fork = false, linked = true, maintainer = false, sameBranch = false) {
+async function fixture(
+  fork = false,
+  linked = true,
+  maintainer = false,
+  sameBranch = false,
+  createOriginal = false,
+) {
   const f = await createRequesterPublicationFixture(checkpoint, "local");
   const local = f.local!;
   if (linked) {
@@ -40,13 +46,19 @@ async function fixture(fork = false, linked = true, maintainer = false, sameBran
   await fs.writeFile(path.join(local.cwd, "original.txt"), "Original contribution\n");
   await local.git("add", "original.txt");
   await local.git("commit", "-m", "Original contributor work");
-  const originalHead = await local.git("rev-parse", "HEAD");
+  const created = createOriginal
+    ? await f.coordinator.requestForSessionV2(f.request("original", f.guest))
+    : undefined;
+  if (created) {
+    expect(created).toMatchObject({ status: "published" });
+  }
+  const originalHead = created?.headCommit ?? (await local.git("rev-parse", "HEAD"));
   const { baseRepo, headRepo } = createPublicationRepositories(fork);
   const pr = {
-    body: "",
-    number: 7,
-    html_url: "https://github.com/openclaw/openclaw/pull/7",
-    user: { id: 101, login: "contributor" },
+    body: created ? f.publishedBodies.at(-1)! : "",
+    number: created ? Number(created.url!.split("/").at(-1)) : 7,
+    html_url: created?.url ?? "https://github.com/openclaw/openclaw/pull/7",
+    user: created ? { id: 42, login: "roboclaw-bot" } : { id: 101, login: "contributor" },
     state: "open",
     draft: true,
     merged: false,
@@ -70,7 +82,7 @@ async function fixture(fork = false, linked = true, maintainer = false, sameBran
   await updateBinding({
     url: pr.html_url,
     host: "github.com",
-    number: 7,
+    number: pr.number,
     base: {
       repository: baseRepo.full_name,
       repositoryId: 10,
@@ -83,7 +95,7 @@ async function fixture(fork = false, linked = true, maintainer = false, sameBran
       branch: pr.head.ref,
       commit: originalHead,
     },
-    origin: "external-pr",
+    origin: created ? "session-publication" : "external-pr",
     preparedHeadCommit: originalHead,
   });
   await fs.writeFile(path.join(local.cwd, "continued.txt"), "Guest continuation\n");
@@ -91,6 +103,7 @@ async function fixture(fork = false, linked = true, maintainer = false, sameBran
   const pushes: string[][] = [];
   const mutations: string[][] = [];
   const remoteCommits = new Set([originalHead]);
+  const contributors = [42, 101];
   let branchHead = originalHead;
   let afterPush: (() => Promise<void>) | undefined;
   let beforeRead: ((endpoint: string) => Promise<void>) | undefined;
@@ -126,7 +139,7 @@ async function fixture(fork = false, linked = true, maintainer = false, sameBran
                         commit: {
                           id: "commit-node",
                           authors: {
-                            nodes: [{ user: { databaseId: 42 } }, { user: { databaseId: 101 } }],
+                            nodes: contributors.map((databaseId) => ({ user: { databaseId } })),
                             pageInfo: { hasNextPage: false, endCursor: null },
                           },
                           committer: { user: { databaseId: 42 } },
@@ -147,6 +160,14 @@ async function fixture(fork = false, linked = true, maintainer = false, sameBran
       }
       const endpoint = argv[argv.indexOf("GET") + 1]!;
       await beforeRead?.(endpoint);
+      if (endpoint === "user/101") {
+        return commandResult(JSON.stringify({ id: 101, login: "contributor" }));
+      }
+      if (endpoint === `repos/${headRepo.full_name}/collaborators/contributor/permission`) {
+        return commandResult(
+          JSON.stringify({ user: { id: 101, login: "contributor" }, permission: "none" }),
+        );
+      }
       const value =
         endpoint === `repos/${baseRepo.full_name}`
           ? baseRepo
@@ -210,6 +231,8 @@ async function fixture(fork = false, linked = true, maintainer = false, sameBran
     originalHead,
     pushes,
     mutations,
+    contributors,
+    created,
     entry,
     publicationSession,
     publish: (key: string) =>
@@ -419,17 +442,17 @@ describe("shared publication to a prepared original PR", () => {
   );
 
   it.each(["owner", "foreign full-write", "missing", "forged", "wrong URL", "missing requester"])(
-    "verifies the original requester before named publisher-PR binding: %s",
+    "verifies receipt-only ownership before named publisher-PR binding: %s",
     async (scenario) => {
-      const f = await fixture(true);
-      f.pr.user = { id: 42, login: "roboclaw-bot" };
-      const published = await f.publish("original");
+      const f = await fixture(false, true, false, true, true);
+      const published = f.created!;
       f.expectPublished(published);
       await f.local.git("reset", "--hard", f.pr.head.sha);
       await fs.writeFile(path.join(f.local.cwd, "continued.txt"), "Next contribution\n");
       if (scenario === "missing requester") {
         f.removeRequesterSnapshot(published.requestId);
       }
+      f.contributors.splice(0);
       const pushes = [...f.pushes];
       f.pr.body =
         scenario === "missing"
@@ -449,9 +472,12 @@ describe("shared publication to a prepared original PR", () => {
         expect(f.binding()?.url).toBe(f.pr.html_url);
       } else {
         await expect(f.coordinator.requestForSessionV2(input)).rejects.toThrow(
-          "no verified publication by your profile",
+          scenario === "wrong URL"
+            ? "no linked account was verified as a contributor"
+            : "no verified publication by your profile",
         );
         expect(f.binding()).toBeUndefined();
+        expect(f.pr.head.sha).toBe(published.headCommit);
         expect(f.pushes).toEqual(pushes);
         expect(await readPublicationWorktreeState(f.local)).toEqual(before);
       }
@@ -459,19 +485,54 @@ describe("shared publication to a prepared original PR", () => {
     },
   );
 
-  it("lets a linked coauthor continue a publisher-authored PR from another session", async () => {
-    const f = await fixture();
-    f.pr.user = { id: 42, login: "roboclaw-bot" };
-    const result = await f.publish("coauthor-continuation");
-    expect(result, JSON.stringify(result)).toMatchObject({
-      status: "published",
-      url: f.pr.html_url,
-    });
-    f.expectWrites(1);
-    expect(await f.local.git("show", f.pr.head.sha + ":original.txt")).toBe(
-      "Original contribution",
-    );
-  });
+  it.each(["linked guest", "linked full-write", "unrelated full-write"])(
+    "binds a named publisher PR without a Gateway receipt only for a contributor: %s",
+    async (scenario) => {
+      const f = await fixture();
+      f.pr.user = { id: 42, login: "roboclaw-bot" };
+      await f.unbind();
+      await useRealSessionReads();
+      if (scenario !== "linked guest") {
+        await syncCanonicalGitHubIdentity({
+          identity: { accountId: 202, login: "maintainer" },
+          authenticationAlias: { kind: "email", email: "publication-maintainer@example.test" },
+        });
+        if (scenario === "linked full-write") {
+          f.contributors.push(202);
+        }
+      }
+      const before = await readPublicationWorktreeState(f.local);
+      const requester = scenario === "linked guest" ? f.guest : f.maintainer;
+      const input = {
+        ...f.request("named-contributor", requester),
+        pullRequestUrl: f.pr.html_url,
+      };
+      if (scenario === "unrelated full-write") {
+        await expect(f.coordinator.requestForSessionV2(input)).rejects.toThrow(
+          "no verified publication by your profile",
+        );
+        expect(f.binding()).toBeUndefined();
+        expect(f.pr.head.sha).toBe(f.originalHead);
+        expect(await readPublicationWorktreeState(f.local)).toEqual(before);
+        f.expectWrites(0);
+        return;
+      }
+      const result = await f.coordinator.requestForSessionV2(input);
+      f.expectPublished(result, f.pr.head.sha);
+      expect(f.pr.head.sha).not.toBe(f.originalHead);
+      expect(f.binding()).toMatchObject({ url: f.pr.html_url, origin: "external-pr" });
+      expect(await f.local.git("merge-base", f.originalHead, f.pr.head.sha)).toBe(f.originalHead);
+      expect(await f.local.git("show", f.pr.head.sha + ":original.txt")).toBe(
+        "Original contribution",
+      );
+      expect(await f.local.git("show", f.pr.head.sha + ":continued.txt")).toBe(
+        "Guest continuation",
+      );
+      expect(f.pr).toMatchObject({ number: 7, body: "", user: { id: 42 } });
+      expect(await f.restart().requestForSessionV2(input)).toEqual(result);
+      f.expectWrites(1);
+    },
+  );
 
   it.each([
     { fork: false, maintainer: false },
