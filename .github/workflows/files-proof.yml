@@ -1,0 +1,94 @@
+name: Files landing proof
+
+on:
+  push:
+    branches:
+      - validation/files-229670
+
+permissions:
+  contents: read
+
+concurrency:
+  group: files-proof-229670
+  cancel-in-progress: false
+
+jobs:
+  proof:
+    if: github.repository == 'roboclaw-bot/openclaw'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CI: "true"
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+    steps:
+      - name: Start evidence record
+        run: |
+          mkdir files-results
+          printf '{"start":%s,"freeKiB":%s}\n' "$(date +%s)" "$(df -Pk . | awk 'NR==2 {print $4}')" > files-results/setup.json
+      - name: Check out proof
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: proof
+          persist-credentials: false
+      - name: Check out candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: openclaw/openclaw
+          ref: a430db8fe557d748772d9fd2c93cba50fe2d352c
+          path: candidate
+          persist-credentials: false
+      - name: Check out baseline
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: openclaw/openclaw
+          ref: e0d8acb041e36b4e7d6f18cbf8303e965d59abcc
+          path: baseline
+          persist-credentials: false
+      - name: Set up Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
+      - name: Install pinned package manager
+        run: npm install --global pnpm@12.15.0
+      - name: Prepare frozen dependencies
+        timeout-minutes: 7
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = a430db8fe557d748772d9fd2c93cba50fe2d352c
+          test "$(git -C ../baseline rev-parse HEAD)" = e0d8acb041e36b4e7d6f18cbf8303e965d59abcc
+          test -z "$(git status --porcelain)"
+          test -z "$(git -C ../baseline status --porcelain)"
+          test "$(node -v)" = v24.24.0
+          test "$(pnpm --version)" = 12.15.0
+          cmp pnpm-lock.yaml ../baseline/pnpm-lock.yaml
+          echo '10733c2f5194efb1da76f44eb2744da6fa1171f56e31fd68f3646217514f3b5e  pnpm-lock.yaml' | sha256sum -c -
+          pnpm install --frozen-lockfile
+          test -z "$(git status --porcelain)"
+          test -z "$(git -C ../baseline status --porcelain)"
+          df -h .
+      - name: Build exact production UI
+        timeout-minutes: 3
+        working-directory: candidate
+        run: pnpm ui:build
+      - name: Install pinned Chromium
+        timeout-minutes: 3
+        working-directory: candidate
+        run: pnpm exec playwright install --with-deps --only-shell chromium
+      - name: Run matched Files proof
+        timeout-minutes: 13
+        run: bash proof/proof/run-files-proof.sh
+      - name: Retain proof evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: files-proof-229670
+          path: |
+            files-results/setup.json
+            files-results/runner.json
+            files-results/files-summary.json
+            files-results/files-browser.json
+            files-results/files-handler.json
+          if-no-files-found: error
+          retention-days: 14
