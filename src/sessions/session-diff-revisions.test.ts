@@ -116,7 +116,7 @@ it.skipIf(process.platform === "win32")(
       await seedRepository(root, { "tracked.txt": "before\n" });
       await write("tracked.txt", "after\n");
       const directories = await useLargeIndex(root);
-      expect(await readCheckoutDiffRevision(root, [], true, timing)).toBeNull();
+      expect(await readCheckoutDiffRevision(root, { summaryOnly: true }, timing)).toBeNull();
       expect(timing.revisionUnavailableReason).toBe("oversized");
       expect(directories.mock.calls.filter(([directory]) => directory === root)).toHaveLength(0);
       expect(
