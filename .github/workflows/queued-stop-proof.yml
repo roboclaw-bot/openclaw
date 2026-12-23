@@ -1,0 +1,117 @@
+name: Queued Stop proof
+on:
+  push:
+    branches: [validation/queued-stop-proof-a0765133]
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'roboclaw-bot/openclaw' && github.actor == 'roboclaw-bot'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      BASE: a0765133d72b7368d13312f4fcd69a504cde8722
+      CANDIDATE: b02e7d71b644069410f2d9ebe5060142e5571696
+      PROBE: src/gateway/server.consumed-source-stop-settlement.product.test.ts
+      REGRESSION: src/gateway/server-methods/chat-send-queued-identity.test.ts
+      OPENCLAW_VITEST_RUNTIME: node
+      PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN: "false"
+      NO_COLOR: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - name: Verify ancestry and independent probe
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = "$CANDIDATE"
+          test "$(git rev-parse "$CANDIDATE^")" = "$BASE"
+          git diff --check "$BASE" "$CANDIDATE"
+          git diff --name-only "$BASE" "$CANDIDATE" | tee "$RUNNER_TEMP/changed"
+          test "$(sha256sum < "$RUNNER_TEMP/changed" | cut -d' ' -f1)" = 88521d097cdbf54da8c28b345d76463afbd659e0e316d131587ac7684463a821
+          cp .github/queued-stop-proof.patch "$RUNNER_TEMP/probe.patch"
+          echo "77ae46dbf19c235d8149b7f9f67325735d934f2ad1dc9867d2965fe1934a06f4  $RUNNER_TEMP/probe.patch" | sha256sum -c -
+          git switch --detach "$BASE"
+      - uses: ./.github/actions/setup-node-env
+        id: setup
+        with:
+          semantic-checks: "true"
+          cache-mode: "off"
+      - name: Compare real Gateway with local provider on both revisions
+        id: compare
+        shell: bash
+        run: |
+          set -euo pipefail
+          for revision in "$BASE" "$CANDIDATE"; do
+            git switch --detach "$revision"
+            git diff --exit-code --quiet HEAD
+            git apply --check "$RUNNER_TEMP/probe.patch"
+            git apply "$RUNNER_TEMP/probe.patch"
+            echo "Testing $revision"
+            code=0
+            node scripts/run-vitest.mjs "$PROBE" --pool=forks --maxWorkers=1 -t 'settles a consumed single input after one targeted Stop' >"$RUNNER_TEMP/probe-$revision.log" 2>&1 || code=$?
+            git apply -R "$RUNNER_TEMP/probe.patch"
+            python3 - "$revision" "$code" <<'PY'
+          import json, os, pathlib, re, sys
+          rev, code = sys.argv[1:]
+          log = (pathlib.Path(os.environ['RUNNER_TEMP']) / f'probe-{rev}.log').read_text(errors='replace')
+          events = []
+          for line in log.splitlines():
+              if 'Q03_WITNESS {' in line:
+                  events.append(json.JSONDecoder().raw_decode(line.partition('Q03_WITNESS ')[2])[0])
+          results = [e for e in events if e.get('stage') == 'result' and e.get('mode') == 'followup']
+          print('Exit:', code, 'results:', len(results), 'setup gate:', re.findall(r'CHECK:[a-zA-Z_]+', log)[-4:])
+          if len(results) != 1:
+              print('Error types:', sorted(set(re.findall(r'\b[A-Za-z]+Error\b|ERR_[A-Z_]+|MODULE_NOT_FOUND', log))))
+              sys.exit('No complete single-input result')
+          result = results[0]
+          failed = {k for k, v in result['checks'].items() if v is not True}
+          frames = result['post'][0]['terminals']
+          print('Terminal states:', frames, 'provider requests:', len(result['calls']), 'failed checks:', sorted(failed))
+          if rev == os.environ['BASE']:
+              if code != '1' or frames != ['aborted','aborted'] or not {'postStream','allSourceAborts'} <= failed <= {'preStream','postStream','allSourceAborts'}:
+                  sys.exit('Baseline did not isolate the duplicate abort')
+          elif code != '0' or failed or frames != ['aborted']:
+              sys.exit('Candidate failed single-abort contract')
+          PY
+          done
+      - name: Verify new regression fails on the original code
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          git switch --detach "$BASE"
+          git restore --source="$CANDIDATE" --worktree -- "$REGRESSION"
+          code=0
+          node scripts/run-vitest.mjs "$REGRESSION" --maxWorkers=1 --pool=forks -t "publishes a consumed input's Stop" > "$RUNNER_TEMP/baseline.log" 2>&1 || code=$?
+          git restore --worktree -- "$REGRESSION"
+          git switch --detach "$CANDIDATE"
+          grep -E 'AssertionError|Tests +[0-9]+ failed|FAIL .*chat-send-queued-identity|expected .* to (have a length|deeply equal)' "$RUNNER_TEMP/baseline.log" | head -12
+          test "$code" -eq 1
+          grep -q 'AssertionError' "$RUNNER_TEMP/baseline.log"
+          grep -Eq 'expect\(terminals\(\)\).toEqual|chat-send-queued-identity.test.ts:24[0-9]:' "$RUNNER_TEMP/baseline.log"
+      - name: Candidate regression and cancellation compatibility
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          git switch --detach "$CANDIDATE"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          git diff --exit-code --quiet HEAD
+          node scripts/run-vitest.mjs "$REGRESSION" src/gateway/chat-abort.test.ts src/gateway/server-methods/chat-aborted-partial.test.ts src/gateway/server-methods/chat-broadcast.test.ts src/gateway/server-methods/chat-send-late-followup.test.ts src/gateway/server.chat-abort-settlement.test.ts src/gateway/server.chat-queued-followup.test.ts src/gateway/server-methods/chat.abort-authorization.test.ts src/gateway/agent-turn/agent-wait-dedupe.test.ts --maxWorkers=1 --pool=forks
+      - name: Formatting and lint on changed files
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          mapfile -t files < "$RUNNER_TEMP/changed"
+          node scripts/run-format.mts --check "${files[@]}"
+          node scripts/run-oxlint.mjs --type-aware --tsconfig config/tsconfig/oxlint.core.json "${files[@]}"
+      - name: Typecheck implementation and focused test shard
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          pnpm tsgo:core
+          node scripts/run-tsgo-core-test-shards.mjs gateway-methods
+          git diff --exit-code --quiet HEAD

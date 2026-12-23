@@ -1,0 +1,175 @@
+diff --git a/src/gateway/server.consumed-source-stop-settlement.product.test.ts b/src/gateway/server.consumed-source-stop-settlement.product.test.ts
+new file mode 100644
+index 00000000000000..6c6ffcd99e86ea
+--- /dev/null
++++ b/src/gateway/server.consumed-source-stop-settlement.product.test.ts
+@@ -0,0 +1,169 @@
++import "../agents/prepared-model-runtime.js";
++import "./server-start.js";
++import { randomUUID } from "node:crypto";
++import { it } from "vitest";
++import { writeOpenAiResponsesText } from "../../test/helpers/openai-responses-sse.js";
++import { resolveFollowupDeliveryStorageKey } from "../auto-reply/reply/queue/delivery-context.js";
++import { getGatewayContextResolver } from "../plugins/runtime/gateway-request-scope.js";
++import { getRpcSource, getRpcSourceIdentity } from "../sessions/session-controller.rpc-sources.js";
++import { acquireTestPortBlock } from "../test-utils/port-claims.js";
++import { GATEWAY_CLIENT_MODES, GATEWAY_CLIENT_NAMES } from "../utils/message-channel.js";
++import { closeProvider, listenProvider } from "./gateway-provider-fixture.test-support.js";
++import { createProductState, productModelConfig, productProvider } from "./server.chat-product.test-support.js";
++import { disconnectGatewayClient, startGatewayWithClient } from "./test-helpers.e2e.js";
++import { buildMockOpenAiResponsesProvider } from "./test-openai-responses-model.js";
++
++const title = "compares consumed-source Stop with actual followup and collect settlement";
++const arr = (v: any): any[] => Array.isArray(v) ? v : [];
++const delay = (ms: number) => new Promise<void>(r => setTimeout(r,ms));
++let seq = 0;
++function log(mode: string, stage: string, data: Record<string,unknown>={}) {
++  process.stdout.write("Q03_WITNESS " + JSON.stringify({seq:++seq,at:Date.now(),mode,stage,...data})+"\n");
++}
++function check(v: unknown, why: string): asserts v { if(!v) throw Error("CHECK:"+why); }
++async function until(why:string, fn:()=>unknown|Promise<unknown>, ms=15000) {
++  const end = Date.now()+ms;
++  do { if(await fn())return; await delay(60); } while(Date.now()<end);
++  throw Error("CHECK:"+why);
++}
++type Mode = "followup" | "collect";
++function freshLabels(raw:string, src:{label:string;input:string}[]) {
++  const b=JSON.parse(raw), all=arr(b.input), boundary=all.findLastIndex(v=>v?.role==="assistant"||v?.type==="function_call_output");
++  const seen:string[]=[];
++  for(const v of all.slice(boundary+1).filter(v=>v?.role==="user"&&(v.type==null||v.type==="message"))) {
++    for(const part of (typeof v.content==="string"?[v.content]:arr(v.content).filter(c=>c.type==="input_text").map(c=>c.text))){
++      if(typeof part!=="string" || /^OpenClaw runtime context for the (?:immediately preceding|following) user message\./.test(part.trimStart()))continue;
++      for(const line of part.replace(/<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>[\s\S]*?<<<END_OPENCLAW_INTERNAL_CONTEXT>>>/g,"").split(/\r?\n/)){
++        const normalized=line.trim().replace(/^\[(?:[A-Z][a-z]{2} )?\d{4}-\d{2}-\d{2} [^\]\n]{4,40}\]\s*/,"");
++        for(const s of src)if(normalized===s.input)seen.push(s.label);
++      }
++    }
++  }
++  return seen;
++}
++async function scenario(mode:Mode) {
++ const src=(mode==="collect"?["R","A","B"]:["R","A"]).map(label=>({label,id:randomUUID(),input:"Please record sample "+randomUUID()+"."}));
++ const key="agent:main:queue-stop-"+randomUUID(), token=randomUUID(), state=await createProductState("queued-source-stop");
++ const held=Promise.withResolvers<void>(), release=Promise.withResolvers<void>();
++ const follow=Promise.withResolvers<void>(), releaseFollow=Promise.withResolvers<void>();
++ let stage="setup", claimed=false, stopSent=false, sourceSettled=false, batchSettled=false;
++ let providerClosed=false,providerAnswered=false;
++ const earlyWire:string[]=[];
++ const errors:unknown[]=[],calls:string[][]=[],wire:{source:string;state:string;reason:unknown}[]=[];
++ const label=(id:unknown)=>src.find(s=>s.id===id)?.label??"other";
++ const frames=(id:string)=>wire.filter(e=>e.source===id);
++ const refs=new Map<string,NonNullable<ReturnType<typeof getRpcSource>>>();
++ let context:ReturnType<NonNullable<ReturnType<typeof getGatewayContextResolver>>>|undefined;
++ let claim:NonNullable<ReturnType<typeof getRpcSource>>["input"]["claim"];
++ let target=src.at(-1)!;
++ const statuses=()=>src.slice(1).map(s=>{
++   const e=context?.dedupe.get("chat:"+s.id);const p=e?.payload as Record<string,unknown>|undefined;
++   return {source:s.label,cache:p?.status??null,summaryAborted:p?.summary==="aborted",match:p?.runId===s.id,reason:p?.stopReason??null,ended:typeof p?.endedAt==="number",phase:refs.get(s.label)?.input.phase,sourceAborted:refs.get(s.label)?.input.abortSignal.aborted,adopted:refs.get(s.label)?.input.custody.adopted===true,complete:refs.get(s.label)?.input.custody.completed===true,registered:getRpcSource(s.id)===refs.get(s.label),terminals:frames(s.label).map(f=>f.state)};
++ });
++ const sample=(s:string,extra:Record<string,unknown>={})=>log(mode,s,{target:target.label,claimed,stopSent,sourceSettled,batchSettled,claimReleased:claim?.released??null,op:claim?.operation?.phase??null,opResult:claim?.operation?.result?.kind??null,providerClosed,providerAnswered,sources:statuses(),...extra});
++ let atSignal:ReturnType<typeof statuses>|undefined,postCut=false;
++ const provider=productProvider(errors,async(raw,res,url)=>{
++   const b=JSON.parse(raw);
++   const respond=()=>writeOpenAiResponsesText(res,{text:"Sample recorded.",messageId:randomUUID(),responseId:randomUUID()});
++   if(b.model!=="sample-model"||url!=="/v1/responses"){respond();return;}
++   const names=freshLabels(raw,src);calls.push(names);log(mode,"provider_request",{ordinal:calls.length,names});
++   if(calls.length===1){held.resolve();await release.promise;respond();return;}
++   if(calls.length===2){
++     res.once("close",()=>{providerClosed=true;sample("provider_close",{responseFinished:res.writableFinished});});
++     follow.resolve();await releaseFollow.promise;
++     if(!res.destroyed&&!res.writableEnded){providerAnswered=true;sample("provider_normal_release");respond();}
++     return;
++   }
++   respond();
++ });
++ let g:Awaited<ReturnType<typeof startGatewayWithClient>>|undefined;
++ const listen=({event,payload}:any)=>{
++   if(event!=="chat"||payload?.sessionKey!==key||!["final","error","aborted"].includes(payload.state))return;
++   const source=label(payload.runId);if(source!=="R"&&stopSent&&claim?.released===false&&!batchSettled)earlyWire.push(source);wire.push({source,state:payload.state,reason:payload.stopReason??null});
++   sample("recipient_terminal",{source,state:payload.state,reason:payload.stopReason??null});
++ };
++ try {
++   const model=buildMockOpenAiResponsesProvider(await listenProvider(provider),"sample-model");
++   const cfg=productModelConfig(state.workspaceDir,model);const portClaim=await acquireTestPortBlock({offsets:[0,1,2,3,4]});
++   const origin="http://127.0.0.1:"+portClaim.port;
++   stage="gateway";g=await startGatewayWithClient({token,clientName:GATEWAY_CLIENT_NAMES.CONTROL_UI,mode:GATEWAY_CLIENT_MODES.WEBCHAT,origin,scopes:["operator.admin","operator.read","operator.write"],portClaim,clientDisplayName:"Queue Stop",configPath:state.configPath,onEvent:listen,cfg:{messages:{queue:{mode}},agents:{defaults:{...cfg.defaults,utilityModel:""}},models:cfg.models,plugins:{enabled:false,slots:{memory:"none"}},tools:{deny:["*"],toolSearch:false},gateway:{auth:{mode:"token",token},controlUi:{allowedOrigins:[origin]}}}});
++   await g.server.startupSettled;
++   const client=g.client, history=()=>client.request<any>("chat.history",{sessionKey:key,limit:50,inputRunIds:src.map(s=>s.id)});
++   const send=(s:typeof target)=>client.request<any>("chat.send",{sessionKey:key,message:s.input,idempotencyKey:s.id,...(s.label!=="R"?{queueMode:mode}:{})});
++   const hist=(h:any)=>({active:h.sessionInfo?.hasActiveRun===true,inFlight:!!h.inFlightRun,pending:h.pendingInputs?.total??null,receipts:arr(h.inputReceipts).map(r=>({source:label(r.runId),state:r.state,queued:r.queued===true,event:!!r.consumedByEventId}))});
++   stage="predecessor";check((await send(src[0])).runId===src[0].id,"root_ack");
++   await until("root_provider",()=>calls.length>0);check(calls[0].join()==="R","root_input");
++   const sub=await client.request<any>("sessions.messages.subscribe",{key});check(sub.subscribed && sub.key===key,"recipient_subscribed");
++   for(const s of src.slice(1)){
++     stage="queue_"+s.label;const ack=await send(s);check(ack.runId===s.id,"queue_ack");
++     await until("pending_"+s.label,async()=>{const h=await history();return arr(h.inputReceipts).some(r=>r.runId===s.id&&r.state==="pending"&&r.queued===true)&&arr(h.pendingInputs?.items).some(i=>i.runId===s.id&&i.queued===true);});
++     const ref=getRpcSource(s.id);check(ref&&getRpcSourceIdentity(ref).sessionKey===key,"bound_source");
++     refs.set(s.label,ref);const ctx=getGatewayContextResolver(ref.input)?.();check(ctx&&(!context||ctx===context),"bound_cache");context=ctx;
++     log(mode,"queued",{source:s.label,status:ack.status,...hist(await history())});
++   }
++   stage="consume";
++   const eligibility=()=>src.slice(1).map(s=>{
++     const i=refs.get(s.label)!.input, f=i.source;
++     return {label:s.label,mode:i.policy.mode,phase:i.phase,payload:i.payload,bound:!!f,ready:!!i.ready,task:!!i.task,
++       priority:i.mailbox.priority===i,holds:i.withdrawalHolds,injection:!!i.injection,debounce:i.mailbox.debounceMs,
++       persisted:f?.userTurnTranscriptRecorder?.hasPersisted()??null,disabled:f?.disableCollectBatching??null,
++       authoring:!!f?.run.skillLibraryAuthoring,participation:!!f?.operatorAuthority?.participationCeiling,room:f?.currentInboundEventKind==="room_event",audio:f?.currentInboundAudio??false};
++   });
++   if(mode==="collect"){const untilReady=Date.now()+2500;while(Date.now()<untilReady&&!eligibility().every(i=>i.bound&&i.phase==="waiting"))await delay(60);}
++   const allInputs=src.slice(1).map(s=>refs.get(s.label)!.input);
++   const deliveryKeys=allInputs.map(i=>i.source&&i.source.turnAdoptionLifecycle?.admission!=="exclusive"?JSON.parse(resolveFollowupDeliveryStorageKey(i.source)):null);
++   const keyDiff=deliveryKeys[0]&&deliveryKeys[1]?deliveryKeys[0].flatMap((v:unknown,n:number)=>v===deliveryKeys[1][n]?[]:[n]):null;
++   log(mode,"before_drain",{eligibility:eligibility(),keyDiff,sameMailbox:allInputs.every(i=>i.mailbox===allInputs[0].mailbox),sourceOrder:allInputs[0].mailbox.items.map(s=>label(s.controllerInput?.protocolRunId))});
++   release.resolve();await until("follow_provider",()=>calls.length>=2,22000);
++   const group=calls[1]; const allQueued=src.slice(1); const expectedGroup=allQueued.map(s=>s.label);
++   const observedGroup=allQueued.filter(s=>group.includes(s.label));
++   check(observedGroup.length>0,"queued_input_at_provider");
++   target=observedGroup.at(-1)!;
++   const ref=refs.get(target.label)!;
++   claim=ref.input.claim??ref.input.mailbox.claim;
++   check(claim&&claim.inputs.includes(ref.input),"real_batch_claim");
++   const members=claim.inputs.map(i=>label(i.protocolRunId));
++   claimed=true;const together=JSON.stringify(members)===JSON.stringify(expectedGroup)&&JSON.stringify(group)===JSON.stringify(expectedGroup);
++   const batchPromise=claim.settlement.promise.then(()=>{batchSettled=true;sample("actual_claim_settled");});
++   const sourcePromise=ref.input.settlement.promise.then(()=>{sourceSettled=true;sample("actual_source_settled");});
++   const stopSample=()=>{atSignal=statuses();postCut=stopSent&&!batchSettled&&claim?.released===false&&ref.input.abortSignal.aborted&&!providerAnswered;sample("actual_source_abort_signal",{postCut});};
++   ref.input.abortSignal.addEventListener("abort",stopSample,{once:true});
++   claim.operation?.abortSignal.addEventListener("abort",()=>sample("actual_operation_abort_signal"),{once:true});
++   const h=await history();sample("provider_consumed",{members,group,together,...hist(h)});
++   check(ref.input.custody.adopted && group.includes(target.label) && !batchSettled && !providerAnswered,"consumed_before_stop");
++   const prev=await send(target);sample("before_stop_replay",{status:prev.status,match:prev.runId===target.id});
++   check(prev.runId===target.id && frames(target.label).length===0 && !providerAnswered && !batchSettled,"pre_stop");
++   stage="targeted_stop";stopSent=true;sample("send_stop",{rpc:"chat.abort",userInitiated:true,discard:false});
++   const stop=await client.request<any>("chat.abort",{sessionKey:key,runId:target.id,userInitiated:true});
++   sample("stop_receipt",{ok:stop.ok===true,aborted:stop.aborted===true,runIds:arr(stop.runIds).map(label)});
++   if(claim?.released===false&&!batchSettled){
++     const live=await send(target);sample("after_stop_replay",{status:live.status,match:live.runId===target.id,ended:typeof live.endedAt==="number"});
++   }
++   if(!batchSettled&&!providerClosed){await Promise.race([batchPromise,delay(600)]);}
++   releaseFollow.resolve();
++   stage="settlement";await until("settled",()=>sourceSettled&&batchSettled,22000);
++   await Promise.all([sourcePromise,batchPromise]);let last=await history(),stable=0,prevState="";
++   await until("stable_session",async()=>{last=await history();const state=JSON.stringify([wire.length,calls.length,last.pendingInputs?.total,last.sessionInfo?.activeRunIds,last.inputReceipts]);const quiet=!last.inFlightRun&&!last.sessionInfo?.hasActiveRun&&!arr(last.sessionInfo?.activeRunIds).length&&last.pendingInputs?.total===0;stable=quiet&&state===prevState?stable+1:0;prevState=state;return stable>=5;});
++   const beforeReplayCalls=calls.length,post=statuses(),again=await send(target);await history();
++   sample("post_settlement_replay",{status:again.status,summaryAborted:again.summary==="aborted",reason:again.stopReason??null,ended:typeof again.endedAt==="number",match:again.runId===target.id,...hist(last),sameCalls:calls.length===beforeReplayCalls});
++   const postTarget=post.find(s=>s.source===target.label)!;const atTarget=atSignal?.find(s=>s.source===target.label);
++   const expectedTerminals=allQueued.every(s=>frames(s.label).length===1&&frames(s.label)[0].state==="aborted");
++   const checks={together,consumed:true,stop:stop.aborted===true&&arr(stop.runIds).includes(target.id),postCut:!!postCut,preCache:atTarget?.cache==="accepted"&&atTarget?.match,preStream:atTarget?.terminals.length===0&&earlyWire.length===0,postCache:postTarget.cache==="timeout"&&postTarget.summaryAborted&&postTarget.match&&postTarget.ended,postStream:frames(target.label).length===1&&frames(target.label)[0].state==="aborted",postReplay:again.status==="timeout"&&again.summary==="aborted"&&again.runId===target.id&&typeof again.endedAt==="number",providerCancelled:providerClosed&&!providerAnswered,allSourceAborts:expectedTerminals,noExtraCalls:calls.length===2,errors:errors.length===0};
++   log(mode,"result",{checks,calls,post,atSignal,earlyWire});return checks;
++ }catch(e){const message=String(e);log(mode,"gate",{stage,check:message.match(/CHECK:[\w_]+/)?.[0]??"operation",code:(e as any)?.code??null,category:/timeout|timed out/i.test(message)?"timeout":"other",calls});throw Error(mode+" evidence gate: "+stage+" "+(message.match(/CHECK:[\w_]+/)?.[0]??"operation"));}
++ finally {release.resolve();releaseFollow.resolve();if(g){await disconnectGatewayClient(g.client);await g.server.close();}await closeProvider(provider);await state.cleanup();log(mode,"closed");}
++}
++it(title,{timeout:230000},async()=>{
++ const findings:string[]=[];
++ for(const mode of ["followup","collect"] as const) {
++   try{const checks=await scenario(mode);for(const [key,ok] of Object.entries(checks))if(!ok)findings.push(mode+":"+key);}catch(e){findings.push(String(e));}
++ }
++ check(!findings.length,"contract_"+findings.join("|"));
++});
++
++it("settles a consumed single input after one targeted Stop", {timeout: 120000}, async () => {
++  const checks = await scenario("followup");
++  for (const [key, ok] of Object.entries(checks)) {
++    check(ok, "single_" + key);
++  }
++});
