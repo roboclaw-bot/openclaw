@@ -1,0 +1,75 @@
+name: Codex trajectory proof 197440
+on:
+  push:
+    branches: ['validation/pr-197440-6a3161eb-newline']
+permissions: {}
+jobs:
+  proof:
+    if: github.repository == 'roboclaw-bot/openclaw'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      OPENCLAW_VITEST_RUNTIME: node
+      OPENCLAW_FORMAT_TOOL: oxfmt
+      GOMAXPROCS: '3'
+      RAYON_NUM_THREADS: '3'
+      BASE: '6a3161eb49852b38d68c0fe56f5eb564ba223191'
+      CANDIDATE: '1cc77f0181f3016091414bf02060ad6710963079'
+      TREE: 'ae91049f69080b938358df4f41719a492b3bd7e0'
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+          token: ''
+      - name: Fetch public candidate and verify both revisions
+        run: |
+          set -euo pipefail
+          git init -q
+          git fetch --no-tags --depth=2 https://github.com/roboclaw-bot/openclaw.git "$CANDIDATE"
+          git checkout --quiet --detach "$CANDIDATE"
+          test "$(git rev-parse HEAD^)" = "$BASE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+          git diff --check "$BASE" HEAD
+          git diff --stat "$BASE" HEAD
+          node -v
+          npm install --prefix "$RUNNER_TEMP/tools" --no-fund --no-audit --ignore-scripts pnpm@12.15.0
+          echo "$RUNNER_TEMP/tools/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Install frozen dependencies
+        run: |
+          pnpm -v
+          pnpm install --frozen-lockfile --prefer-offline --reporter=append-only > "$RUNNER_TEMP/install.log" 2>&1 || { tail -35 "$RUNNER_TEMP/install.log"; exit 1; }
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Require SQLite newline assertion to fail before fix
+        run: |
+          set -euo pipefail
+          f=extensions/codex/src/app-server/event-projector-tool-items.ts
+          git show "$BASE:$f" > "$f"
+          trap 'git restore --source=HEAD -- "$f"' EXIT
+          log="$RUNNER_TEMP/red.log"
+          if node scripts/run-vitest.mjs extensions/codex/src/app-server/trajectory.test.ts --maxWorkers=1 -t 'persists a single newline' > "$log" 2>&1; then echo 'Expected failure did not occur'; exit 1; fi
+          grep -E 'persists a single newline|AssertionError|received|Received:|Tests |Test Files|^Error:' "$log" | tail -20 || true
+          grep -q 'persists a single newline' "$log"
+          grep -q 'AssertionError' "$log"
+          grep -q 'undefined' "$log"
+      - name: Verify SQLite, native command, replay and output fidelity
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          git diff --exit-code --quiet HEAD -- extensions/codex
+          s=extensions/codex/src/app-server
+          node scripts/run-vitest.mjs "$s/trajectory.test.ts" "$s/event-projector.output-fidelity.test.ts" "$s/event-projector.output-fidelity.native.test.ts" --maxWorkers=1
+      - name: Check formatting and lint
+        if: always() && !cancelled()
+        run: |
+          set -euo pipefail
+          s=extensions/codex/src/app-server
+          files=("$s/event-projector-tool-items.ts" "$s/event-projector-tool-transcript.ts" "$s/trajectory.test.ts")
+          pnpm exec oxfmt --check "${files[@]}"
+          node scripts/run-oxlint.mjs --tsconfig tsconfig.extensions.json "${files[@]}"
+      - name: Typecheck extension and test projects
+        if: always() && !cancelled()
+        run: |
+          pnpm tsgo:extensions
+          pnpm tsgo:extensions:test
