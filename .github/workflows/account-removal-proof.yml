@@ -1,0 +1,109 @@
+name: Gateway account removal proof 167431
+on:
+  push:
+    branches: [validation/gateway-167431-irc]
+permissions: {}
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {lane: irc-main, sha: "a32c3b1a1058aaac15decd3fd24e2b6291cc8f0b", tree: "0a6358d872c3e4d3d2c850ee8d5581b525b1eeb6"}
+    name: ${{ matrix.lane }}
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "26.15.1"
+          package-manager-cache: false
+      - name: Verify pinned source and run isolated checks
+        shell: bash
+        env:
+          REV: ${{ matrix.sha }}
+          TREE: ${{ matrix.tree }}
+          LANE: ${{ matrix.lane }}
+        run: |
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP/isolated" TMPDIR="$RUNNER_TEMP" CI=true NODE_OPTIONS=--max-old-space-size=8192 GOMEMLIMIT=9GiB BASE=a32c3b1a1058aaac15decd3fd24e2b6291cc8f0b LANE="$LANE" REV="$REV" TREE="$TREE" bash -eu -o pipefail <<'PROOF'
+          set -euo pipefail
+          printf 'lane=%s checked_commit=%s\n' "$LANE" "$REV"
+          mkdir -p "$HOME" "$TMPDIR"
+          git init -q source
+          cd source
+          git remote add origin https://github.com/roboclaw-bot/openclaw.git
+          if [[ "$LANE" == irc-main ]]; then git remote set-url origin https://github.com/openclaw/openclaw.git; fi
+          git fetch -q --no-tags --depth=1 origin "$REV"
+          git -c advice.detachedHead=false checkout -q --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$REV"
+          test "$(git rev-parse HEAD^{tree})" = "$TREE"
+          node -v
+          npm install --prefix "$HOME/tools" --ignore-scripts --no-audit --no-fund pnpm@12.15.0
+          export PATH="$HOME/tools/node_modules/.bin:$PATH"
+          pnpm --version
+          if [[ "$LANE" == irc-* ]]; then
+            sudo apt-get -qq update
+            (cd "$HOME" && apt-get -qq download ngircd && dpkg-deb -x ngircd*.deb irc)
+            "$HOME/irc/usr/sbin/ngircd" --version
+            printf '%s\n' '[Global]' 'Name = proof.irc.invalid' 'Info = Isolated channel reload test' 'Listen = 127.0.0.1' 'Ports = 16667' "PidFile = $HOME/irc.pid" '[Options]' 'DNS = no' 'Ident = no' 'PAM = no' > "$HOME/irc.conf"
+            curl -fsSL --retry 2 https://api.github.com/gists/a62e6702bb3f27671c7395b9dbcd7e22/627fe0c52f0fa978a88097fb798dd9e39883857a | jq -j '.files["proof.mjs"].content' > "$HOME/driver.mjs"
+            echo "2a964b9fab3e7b9d8a9a08b61bfa16c0ffd5321126381d40fe630cbc96a71213  $HOME/driver.mjs" | sha256sum -c -
+            sed -i "s/, heartbeat: { every: '0m' }//" "$HOME/driver.mjs"
+            echo "2c9fcab889b4a7d0f1465dbdb0a09ba9b1c727b94664ee008d5a03790bdae600  $HOME/driver.mjs" | sha256sum -c -
+          fi
+          pnpm install --frozen-lockfile --reporter=append-only > "$HOME/install.log" 2>&1 || { tail -35 "$HOME/install.log"; exit 1; }
+          tail -3 "$HOME/install.log"
+          case "$LANE" in
+            irc-*)
+              pnpm build > "$HOME/build.log" 2>&1 || { tail -50 "$HOME/build.log"; exit 1; }
+              tail -6 "$HOME/build.log"
+              git status --short
+              test -z "$(git status --porcelain)"
+              "$HOME/irc/usr/sbin/ngircd" -n -f "$HOME/irc.conf" > "$HOME/server.log" 2>&1 &
+              irc=$!
+              trap 'kill "$irc" 2>/dev/null || true' EXIT
+              sleep 1
+              kill -0 "$irc" || { tail -8 "$HOME/server.log"; exit 1; }
+              rc=0
+              timeout 300 node "$HOME/driver.mjs" "$PWD" 16667 "$HOME/observation" > "$HOME/trace" 2>&1 || rc=$?
+              grep -E '^\{"event":"(provenance|sibling_delivery|unrelated_request_active|removal_complete|unrelated_request_completed|PASS)"' "$HOME/trace" || true
+              if [[ $rc != 0 ]]; then
+                grep -E '^(Error|TypeError|AssertionError|RangeError|    at |Node.js)' "$HOME/trace" | grep -Eiv 'auth|token|password|secret|bearer' | head -20 || true
+                if test -f "$HOME/observation/gateway.log"; then
+                  grep -Eio 'deferring until [0-9]+ gateway request.s.|invalid config|unknown key|unrecognized key|gateway starting|channel reload|restart required|connection refused|not configured|starting provider|plugin not found|failed to load|invalid input|invalid .*configuration' "$HOME/observation/gateway.log" | cut -c1-80 | sort | uniq -c | head -18 || true
+                fi
+              fi
+              if [[ "$LANE" == irc-main ]]; then
+                test $rc -ne 0
+                grep -q '"event":"unrelated_request_active","pending":true' "$HOME/trace"
+                grep -Eq 'RPC timeout: config.apply|removal must finish while unrelated request remains active|reply must use the original sibling socket|removed runtime account must be absent' "$HOME/trace"
+                echo 'CONTROL: reproduced removal failure during an unrelated request'
+              else
+                test $rc -eq 0
+                grep -q '"event":"PASS","cases":2,"siblingTransportReconnects":0' "$HOME/trace"
+              fi ;;
+            reload|accounts|planner)
+              case "$LANE" in
+                reload) tests=(server-reload-handlers server-reload-channel-restart server-reload-channel-restart.inactive-accounts) ;;
+                accounts) tests=(server-channels server-channels.account-lifetime server-aux-handlers) ;;
+                planner) tests=(config-reload-plan config-reload server-secrets-reload.model-runtime server-reload-model-runtime-scope) ;;
+              esac
+              files=()
+              for f in "${tests[@]}"; do files+=("src/gateway/$f.test.ts"); done
+              pnpm test "${files[@]}" --maxWorkers=1 ;;
+            types)
+              pnpm tsgo
+              node scripts/run-tsgo-core-test-shards.mjs --ci-graphs-json '["core-test-gateway-root","core-test-gateway-server"]' ;;
+            check)
+              git fetch -q --no-tags --depth=1 https://github.com/openclaw/openclaw.git "$BASE"
+              git diff --check "$BASE" HEAD
+              mapfile -t files < <(git diff --name-only "$BASE" HEAD)
+              mapfile -t ts < <(git diff --name-only "$BASE" HEAD -- '*.ts')
+              pnpm exec oxfmt --check "${files[@]}"
+              pnpm exec oxlint --type-aware "${ts[@]}"
+              pnpm docs:check-mdx
+              pnpm docs:check-links
+              pnpm docs:budget ;;
+            *) exit 2 ;;
+          esac
+          PROOF
