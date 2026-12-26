@@ -1,0 +1,43 @@
+name: Android multi-document proof 191316
+on:
+  push:
+    branches: [validation/191316-ba96ce58]
+permissions: {}
+jobs:
+  device:
+    if: github.repository == 'roboclaw-bot/openclaw'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      HEAD_COMMIT: ba96ce5872c965218c0d6c0bb36308fcee859615
+      HEAD_TREE: 7ac546ee1028334d4137185962f703a1b6bde952
+      MAIN_COMMIT: 19e05eb3a4fde0270ff390570d50eafa6abc2428
+      ANDROID_SERIAL: emulator-5556
+    steps:
+      - name: Load only the pinned public test and source commits
+        run: |
+          set -euo pipefail
+          git init -q harness
+          git -C harness fetch --depth=1 --no-tags https://github.com/roboclaw-bot/openclaw.git "$GITHUB_SHA"
+          git -C harness checkout -q --detach "$GITHUB_SHA"
+          git init -q product
+          git -C product fetch --depth=1 --no-tags https://github.com/openclaw/openclaw.git refs/pull/191316/head "$MAIN_COMMIT"
+          test "$(git -C product rev-parse FETCH_HEAD)" = "$HEAD_COMMIT"
+          test "$(git -C product rev-parse "$HEAD_COMMIT^{tree}")" = "$HEAD_TREE"
+          git -C product checkout -q --detach "$HEAD_COMMIT"
+          mkdir proof
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24.22.1'
+          package-manager-cache: false
+      - name: Build unmodified Android app and compare installed behavior
+        timeout-minutes: 26
+        run: bash harness/run.sh
+      - name: Retain observations and build bindings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: share-191316-ba96ce58
+          path: proof/
+          retention-days: 5
+          if-no-files-found: error

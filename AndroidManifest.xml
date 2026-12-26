@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="test.example.documents">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="36" />
+    <queries><package android:name="ai.openclaw.app.debug" /></queries>
+    <application android:label="Sample documents" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        <activity android:name=".Send" android:exported="true" />
+        <provider android:name=".Documents" android:authorities="test.example.documents" android:exported="false" android:grantUriPermissions="true" />
+    </application>
+</manifest>
