@@ -74,10 +74,18 @@ def choose(nodes,name):
     assert node is not None and node.get('enabled')=='true',name
     tap(node)
     return wait('^Add attachment$')[0]
-def check_draft(nodes):
-    assert find(nodes,'Quarterly') is not None
-    assert find(nodes,'Agenda[.]pdf') is not None
-    assert find(nodes,'Sample[.]json|Large[.]pdf') is None
+def check_draft(nodes,expected=('Agenda.pdf',)):
+    editors=[n.get('text') for n in nodes if n.get('class')=='android.widget.EditText' and n.get('package')==app]
+    assert editors==['Quarterly report'],editors
+    chips=[n.get('text') for n in nodes if n.get('package')==app and re.fullmatch(r'.+[.](?:csv|pdf|json|txt)',n.get('text',''),re.I)]
+    assert sorted(chips)==sorted(expected),(chips,expected)
+    assert sum(n.get('content-desc')=='Remove attachment' for n in nodes)==len(expected)
+warning='Unsupported file type|Could not stage an attachment|could not be added|not supported|omitted|failed to stage|could not be staged'
+def clear_warning():
+    click('^Dismiss attachment warning$')
+    nodes,_=wait('^Add attachment$')
+    check_draft(nodes)
+    assert find(nodes,warning+'|Dismiss attachment warning') is None
 def unhandled(typ,err,tb):
     try:
         observe()
@@ -103,16 +111,17 @@ def start():
     if bottom(typed)<bottom(nodes)-100:
         sh('input','keyevent','4')
         time.sleep(.7)
-    wait('Quarterly')
+    check_draft(wait('Quarterly')[0],())
 
 def routes():
     aliases=['text/comma-separated-values','text/x-csv','text/x-markdown']
     for mime in aliases+['text/csv','text/markdown','application/json','text/plain']:
         result=sh('cmd','package','query-activities','--components','--user','0','-a','android.intent.action.SEND_MULTIPLE','-c','android.intent.category.DEFAULT','-t',mime,'-p',app)
-        match=app+'/ai.openclaw.app.MainActivity' in result or app+'/.MainActivity' in result
+        match=result in (app+'/ai.openclaw.app.MainActivity',app+'/.MainActivity')
         want=mime in ['text/csv','text/markdown'] or (stage=='after' and mime in aliases)
         print(stage,mime,repr(result),match,flush=True)
-        assert 'Error' not in result and 'Exception' not in result and match==want,(mime,result)
+        if want: assert match,(mime,result)
+        else: assert result=='No activities found',(mime,result)
 
 def share_flow():
     start()
@@ -120,17 +129,14 @@ def share_flow():
     check_draft(wait('Agenda[.]pdf')[0])
     capture('initial')
     send('mixed')
-    nodes,_=wait('Unsupported file type|Could not stage an attachment|could not be added|not supported|omitted|failed to stage|could not be staged')
+    nodes,_=wait(warning)
     check_draft(nodes)
     capture('mixed')
     if stage=='after':
         assert find(nodes,'Unsupported file type') is not None
         assert find(nodes,'Other attachments could not be added') is not None
         assert find(nodes,'CSV, or Markdown') is not None
-    click('^Dismiss attachment warning$|^Dismiss$')
-    nodes,_=wait('^Add attachment$')
-    check_draft(nodes)
-    assert find(nodes,'Other attachments could not be added|Unsupported file type') is None
+    clear_warning()
     capture('dismissed')
     send('csv')
     nodes,_=wait('Share reports|OpenClaw|Sharing|Share with|Quick Share|Share to|No apps|Nearby|CSV|Files')
@@ -141,24 +147,28 @@ def share_flow():
     if not any('intentresolver' in n.get('package','') or n.get('package','')=='android' for n in nodes):
         raise AssertionError('System chooser not open')
     capture('chooser')
-    if stage=='before':
-        assert choice(nodes) is None
-        return
-    entry=choice(nodes)
-    if entry is None:
+    for page in range(7):
+        entry=choice(nodes)
+        if stage=='after' and entry is not None: break
+        assert entry is None,'Unexpected baseline handler'
+        if find(nodes,'No apps|No application|No compatible apps') is not None: break
+        prior=[(label(n),n.get('bounds')) for n in nodes]
         sh('input','swipe','480','1880','480','400','500')
         time.sleep(.8)
         nodes=observe()
-        entry=choice(nodes)
-        capture('chooser-expanded')
+        assert any('intentresolver' in n.get('package','') or n.get('package','')=='android' for n in nodes)
+        capture('chooser-'+str(page))
+        if prior==[(label(n),n.get('bounds')) for n in nodes]: break
+    else: raise AssertionError('Chooser end not reached')
+    if stage=='before':
+        assert choice(nodes) is None
+        return
     assert entry is not None,'OpenClaw missing from chooser'
     tap(entry)
     nodes,_=wait('East[.]csv|West[.]csv')
     capture('recovered')
-    check_draft(nodes)
-    for name in ['East.csv','West.csv']:
-        assert filename(nodes,name) is not None,name
-    assert find(nodes,'Other attachments could not be added|Unsupported file type') is None
+    check_draft(nodes,('Agenda.pdf','East.csv','West.csv'))
+    assert find(nodes,warning+'|Dismiss attachment warning') is None
 
 def picker_flow():
     start()
@@ -183,11 +193,11 @@ def picker_flow():
     choose(picker(),'Sample.json')
     check_draft(wait('Unsupported file type')[0])
     capture('rejected')
-    click('^Dismiss attachment warning$|^Dismiss$')
+    clear_warning()
     choose(picker(),'Budget.csv')
     nodes,_=wait('Budget[.]csv')
-    check_draft(nodes)
-    assert find(nodes,'Unsupported file type') is None
+    check_draft(nodes,('Agenda.pdf','Budget.csv'))
+    assert find(nodes,warning+'|Dismiss attachment warning') is None
     capture('picker-recovered')
 
 import traceback
