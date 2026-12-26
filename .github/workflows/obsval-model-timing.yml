@@ -1,0 +1,56 @@
+name: Model timing focused validation
+on:
+  push:
+    branches: [validation/obsval-model-timing-c0cf115]
+permissions:
+  contents: read
+jobs:
+  focused:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: c0cf115eec9d04f7cb91faa5da9af76b88d56f44
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify reviewed candidate
+        run: |
+          test "$(git rev-parse HEAD)" = c0cf115eec9d04f7cb91faa5da9af76b88d56f44
+          git merge-base --is-ancestor 4f507e1e0f8bf351431a65009367ef94c80ae515 HEAD
+          git log -1 --format='%H %s'
+      - uses: ./.github/actions/setup-node-env
+        with:
+          install-deps: "false"
+          cache-mode: "off"
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Focused compatibility and regression tests
+        run: >-
+          node scripts/run-vitest.mjs
+          src/agents/embedded-agent-runner/run/attempt.model-diagnostic-lifecycle.test.ts
+          src/agents/embedded-agent-runner/run/attempt.model-diagnostic-accounting.test.ts
+          src/agents/embedded-agent-runner/run/attempt.model-wait.test.ts
+          src/agents/simple-completion-diagnostics.test.ts
+          extensions/diagnostics-otel/src/service.response-model.test.ts
+          extensions/diagnostics-otel/src/service.test.ts
+          packages/ai/src/transports/openai-completions-timing.test.ts
+          packages/ai/src/transports/openai-completions-transport.requests.test.ts
+          --maxWorkers=1
+      - name: Changed-file lint and formatting
+        run: |
+          git diff --check 4f507e1e0f8bf351431a65009367ef94c80ae515 HEAD
+          pnpm exec oxlint $(git diff --name-only 4f507e1e0f8bf351431a65009367ef94c80ae515 HEAD -- '*.ts')
+          pnpm exec oxfmt --check $(git diff --name-only 4f507e1e0f8bf351431a65009367ef94c80ae515 HEAD)
+          pnpm docs:budget
+      - name: Changed-file TypeScript
+        env:
+          GOMAXPROCS: "2"
+        run: |
+          mkdir -p .openclaw/tmp
+          node <<'JS'
+          const fs = require('node:fs');
+          const { execFileSync } = require('node:child_process');
+          const files = execFileSync('git', ['diff', '--name-only', '4f507e1e0f8bf351431a65009367ef94c80ae515', 'HEAD', '--', '*.ts'], { encoding: 'utf8' }).trim().split('\n');
+          fs.writeFileSync('.openclaw/tmp/tsconfig.json', JSON.stringify({ extends: '../../tsconfig.json', compilerOptions: { rootDir: '../..', noEmit: true }, include: [...files.map(file => '../../' + file), '../../src/types/**/*.d.ts', '../../types/**/*.d.ts'] }));
+          JS
+          node scripts/run-tsgo.mjs -p .openclaw/tmp/tsconfig.json
