@@ -1,11 +1,22 @@
 name: Android multi-document proof 191316
 on:
-  push:
-    branches: [validation/191316-ba96ce58]
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: Exact PR head to validate
+        required: true
+        type: string
+      include_android:
+        description: Run Android validation
+        required: true
+        type: boolean
 permissions: {}
 jobs:
   device:
-    if: github.repository == 'roboclaw-bot/openclaw'
+    if: >-
+      github.repository == 'roboclaw-bot/openclaw' &&
+      github.ref == 'refs/heads/validation/191316-ba96ce58' &&
+      inputs.include_android && inputs.target_ref == 'ba96ce5872c965218c0d6c0bb36308fcee859615'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
