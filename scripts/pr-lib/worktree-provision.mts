@@ -1,18 +1,12 @@
 import { spawnSync } from "node:child_process";
-import { constants } from "node:fs";
+import { constants, writeSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { withWorktreeAllocationLease } from "../../src/agents/worktrees/allocation.js";
-import {
-  estimateWorktreeGitBytes,
-  requireWorktreeDiskSpace,
-} from "../../src/agents/worktrees/capacity.js";
-import { addManagedWorktree } from "../../src/agents/worktrees/checkout.js";
+import { estimateWorktreeGitBytes } from "../../src/agents/worktrees/capacity.js";
 import { WORKTREE_CHECKOUT_TIMEOUT_MS } from "../../src/agents/worktrees/git.js";
-import { getRuntimeConfig } from "../../src/config/config.js";
-import { resolveStateDir } from "../../src/config/paths.js";
 import {
   executeGitCommand,
   executeGitCommandBuffered,
@@ -20,7 +14,9 @@ import {
   normalizeGitPathForFilesystem,
   requireGitCommandOutput,
 } from "../../src/infra/git-exec.js";
+import { lstatIfExists } from "../../src/infra/path-existence.js";
 import { isDirectRunUrl } from "../lib/direct-run.mjs";
+import { formatProvisionError } from "./worktree-provision-error.mjs";
 
 type ProvisionParams = {
   root: string;
@@ -32,16 +28,33 @@ type ProvisionParams = {
 };
 type GitPolicyReader = (args: string[]) => ReturnType<typeof executeGitCommand>;
 
+function moveGitConfigToParameters(env: NodeJS.ProcessEnv): void {
+  const quote = (name: string) => {
+    const value = env[name];
+    if (value === undefined) {
+      throw new Error(`Missing ${name} for GIT_CONFIG_COUNT.`);
+    }
+    return `'${value.replaceAll("'", "'\\''")}'`;
+  };
+  const entries = Array.from(
+    { length: Number(env.GIT_CONFIG_COUNT ?? 0) },
+    (_, index) => `${quote(`GIT_CONFIG_KEY_${index}`)}=${quote(`GIT_CONFIG_VALUE_${index}`)}`,
+  );
+  delete env.GIT_CONFIG_COUNT;
+  env.GIT_CONFIG_PARAMETERS = [...entries, env.GIT_CONFIG_PARAMETERS].filter(Boolean).join(" ");
+}
+
 /** Preserve native PR hooks without enabling them in Gateway-owned Git. */
-async function needsNativeGit(git: GitPolicyReader, env: NodeJS.ProcessEnv): Promise<boolean> {
-  // Managed Git replaces GIT_CONFIG_COUNT, so keep those callers on native Git.
-  // GIT_CONFIG_PARAMETERS is preserved, including the supervisor's maintenance
-  // lifetime settings; effective hook/fsmonitor/include policy is checked below.
+async function needsNativeGit(
+  git: GitPolicyReader,
+  env: NodeJS.ProcessEnv,
+  commonDir: string,
+): Promise<boolean> {
   if (
     Object.entries(env).some(
       ([name, value]) =>
         value !== undefined &&
-        /^(GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)|GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES))$/i.test(
+        /^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)$/i.test(
           name,
         ),
     )
@@ -53,9 +66,7 @@ async function needsNativeGit(git: GitPolicyReader, env: NodeJS.ProcessEnv): Pro
     // Conditions can change when Git switches from the source to the new branch/path.
     return true;
   }
-  const worktreeConfig = await git(["config", "--get-regexp", "^extensions\\.worktreeconfig$"]);
-  if (worktreeConfig.termination !== "exit" || worktreeConfig.code !== 1) {
-    // Source and destination can have different hook/fsmonitor settings.
+  if (await lstatIfExists(path.join(commonDir, "config.worktree"))) {
     return true;
   }
   const fsmonitor = await git(["config", "--type=bool", "--get", "core.fsmonitor"]);
@@ -123,6 +134,75 @@ async function needsNativeGit(git: GitPolicyReader, env: NodeJS.ProcessEnv): Pro
   }
 }
 
+let advertisedCleanupGrace = false;
+
+/** The private registry upgrades through the same captured owner as standalone Doctor. */
+async function preparePrStateSchema(
+  env: NodeJS.ProcessEnv,
+  assertCurrent: () => void,
+  signal?: AbortSignal,
+): Promise<void> {
+  const { preflightOpenClawDatabaseSchemas } =
+    await import("../../src/state/openclaw-database-preflight.js");
+  assertCurrent();
+  const preflight = await preflightOpenClawDatabaseSchemas({
+    env,
+    signal,
+    scope: "state",
+    preserveSourceArtifacts: false,
+  });
+  assertCurrent();
+  // An unclassified store is never assumed current: guarded preparation re-inspects it
+  // instead of leaving a pending migration to the uncaptured lease open.
+  const migration =
+    preflight.pendingMigrations?.find(({ kind }) => kind === "state") ??
+    preflight.indeterminate.find(({ kind }) => kind === "state");
+  // Missing/current stores keep ordinary allocation concurrency and admission.
+  if (!migration) {
+    return;
+  }
+  const { acquireGatewayStateOwner } = await import("../../src/infra/gateway-state-owner.js");
+  const { createOpenClawDatabaseMaintenanceScope } =
+    await import("../../src/state/openclaw-state-db-async-lifecycle.js");
+  const { runWithDoctorMigrationBackup } =
+    await import("../../src/infra/update-doctor-migration-attribution.js");
+  const { captureFreshDoctorMigrationTables } =
+    await import("../../src/commands/doctor-migration-backup.js");
+  const { completeDoctorMigrationBackups } =
+    await import("../../src/commands/doctor-migration-backup-artifacts.js");
+  const { prepareOpenClawStateDatabaseSchema } =
+    await import("../../src/state/openclaw-state-db.js");
+  assertCurrent();
+  const owner = acquireGatewayStateOwner({ databasePath: migration.path });
+  const resources = createOpenClawDatabaseMaintenanceScope({
+    schemaMaintenance: true,
+    assertOwnerCurrent() {
+      owner.assertCurrent();
+      assertCurrent();
+    },
+    assertDatabaseAccess: owner.assertDatabaseAccess,
+  });
+  try {
+    await resources.run(() =>
+      runWithDoctorMigrationBackup(captureFreshDoctorMigrationTables, async () => {
+        const result = await prepareOpenClawStateDatabaseSchema({ env }, "doctor-preparation");
+        assertCurrent();
+        if (result.warnings.length) {
+          throw new Error(result.warnings.join("\n"));
+        }
+        completeDoctorMigrationBackups(env, [migration.path], true);
+      }),
+    );
+  } finally {
+    try {
+      await resources.close();
+      assertCurrent();
+    } finally {
+      owner.release();
+    }
+  }
+}
+
 async function provisionPrWorktree(params: ProvisionParams): Promise<void> {
   if (
     !/^[1-9][0-9]*$/.test(params.pr) ||
@@ -132,11 +212,14 @@ async function provisionPrWorktree(params: ProvisionParams): Promise<void> {
   ) {
     throw new Error("Invalid native PR provisioning identity.");
   }
+  moveGitConfigToParameters(process.env);
   const env = { ...process.env };
   const root = await fs.realpath(params.root);
+  const stateDir = path.join(root, ".local", "pr-state");
+  // Wrapper leases and template records must never open the operator's Gateway database.
+  const storageEnv = { ...env, OPENCLAW_STATE_DIR: stateDir };
   const lockOwner = fileURLToPath(new URL("./operation-lock.sh", import.meta.url));
   const assertPrAuthority = () => {
-    params.signal?.throwIfAborted();
     // Consume the shell owner's current-ref predicate; do not invent a second lock.
     const checked = spawnSync(
       process.platform === "win32" ? "bash" : "/bin/bash",
@@ -158,14 +241,30 @@ async function provisionPrWorktree(params: ProvisionParams): Promise<void> {
       },
     );
     if (checked.status !== 0) {
+      // A failed check does not prove lock loss. Preserve process evidence for
+      // the existing redacted diagnostic formatter instead of guessing its cause.
       throw new Error(
-        "PR operation lock changed or is unreadable; retain provisioning state for recovery.",
+        `PR operation lock check failed (status=${checked.status}, signal=${checked.signal}); retain provisioning state for recovery.${checked.stderr?.trim() ? `\n${checked.stderr.trim()}` : ""}`,
+        { cause: checked.error },
       );
     }
   };
   assertPrAuthority();
+  await preparePrStateSchema(
+    storageEnv,
+    () => {
+      params.signal?.throwIfAborted();
+      assertPrAuthority();
+    },
+    params.signal,
+  );
   await withWorktreeAllocationLease(
-    { env, signal: params.signal, commitGuard: assertPrAuthority },
+    {
+      env: storageEnv,
+      signal: params.signal,
+      commitGuard: assertPrAuthority,
+      rollbackGuard: assertPrAuthority,
+    },
     async (guard) => {
       const assertCurrent = () => {
         guard.signal?.throwIfAborted();
@@ -179,7 +278,6 @@ async function provisionPrWorktree(params: ProvisionParams): Promise<void> {
         killProcessTree: true,
       };
       const rawGit = async (args: string[], cwd = root) => {
-        assertCurrent();
         const result = await executeGitCommand(cwd, args, gitOptions);
         assertCurrent();
         return result;
@@ -223,7 +321,8 @@ async function provisionPrWorktree(params: ProvisionParams): Promise<void> {
       const destination = path.join(resolvedWorktreeRoot, `pr-${params.pr}`);
       // Native PR tooling supports a symlinked parent. Keep that path on Git
       // rather than registering managed templates under an aliased namespace.
-      const native = resolvedWorktreeRoot !== worktreeRoot || (await needsNativeGit(rawGit, env));
+      const native =
+        resolvedWorktreeRoot !== worktreeRoot || (await needsNativeGit(rawGit, env, commonDir));
       const gitBytes = await estimateWorktreeGitBytes(root, params.seed, {
         signal: guard.signal,
         assertCurrent,
@@ -233,20 +332,39 @@ async function provisionPrWorktree(params: ProvisionParams): Promise<void> {
           ? { text: executeGitCommandBytes, buffered: executeGitCommandBuffered }
           : undefined,
       });
-      const requireSpace = (cloneBytes?: number) => {
-        assertCurrent();
-        requireWorktreeDiskSpace(
+      // Capacity rounds every blob up to 4 KiB. Allow 16 small files/second
+      // on loaded disks, plus startup time, bounded to four hours per checkout.
+      const checkoutBudget = {
+        timeoutMs: Math.min(
+          4 * 60 * 60_000,
+          WORKTREE_CHECKOUT_TIMEOUT_MS + Math.ceil(gitBytes / 65_536) * 1000,
+        ),
+        // Deletion is cheaper than checkout, but Git must finish its signal cleanup
+        // before the process owner escalates. Keep the same measured size input.
+        killGraceMs: Math.min(30 * 60_000, 30_000 + Math.ceil(gitBytes / 1024 ** 2) * 1000),
+      };
+      if (env.OPENCLAW_PR_LOCK_NOTIFY_FD === "3") {
+        // The supervisor must keep this process alive while it joins Git and
+        // removes an owned partial checkout after an external interrupt.
+        writeSync(
+          3,
+          `phase\tcleanup-grace\t${checkoutBudget.timeoutMs + checkoutBudget.killGraceMs}\n`,
+        );
+        advertisedCleanupGrace = true;
+      }
+      const requireSpace = (cloneBytes?: number) =>
+        guard.requireDiskSpace(
           [
             { path: destination, bytes: cloneBytes ?? 2 * gitBytes },
             { path: commonDir, bytes: 0 },
             { path: root, bytes: 0 },
-            { path: resolveStateDir(env), bytes: 0 },
+            { path: stateDir, bytes: 0 },
           ],
           "worktree allocation",
         );
-      };
       assertCurrent();
-      requireSpace(0);
+      await requireSpace(0);
+      assertCurrent();
       await fs.mkdir(worktreeRoot, { recursive: true });
       assertCurrent();
       if ((await fs.realpath(worktreeRoot)) !== resolvedWorktreeRoot) {
@@ -255,26 +373,109 @@ async function provisionPrWorktree(params: ProvisionParams): Promise<void> {
       await assertSeed();
       let templateCloned = false;
       if (native) {
-        // Git, not the adapter, runs hooks. No replay, reset, or cleanup after failure.
-        requireSpace();
+        // Exclusive reservation proves custody; an old damaged checkout is never adopted.
+        await requireSpace();
+        assertCurrent();
+        await fs.mkdir(destination);
+        const reserved = await fs.lstat(destination);
+        const removeReservation = async (recursive: boolean) => {
+          // Git removes registration before the directory. Its forced termination
+          // can interrupt that walk, even after .git itself has been removed.
+          // Reuse the cleanup owner's complete backlink scan; never infer absence
+          // from Git's listing, which silently omits damaged admin entries.
+          const state = spawnSync(
+            process.platform === "win32" ? "bash" : "/bin/bash",
+            [
+              "-c",
+              'set -euo pipefail; source "$1/worktree.sh"; source "$1/common.sh"; canonical_repo_root="$2"; pr_worktree_state "$3" | jq -er \'select(.present and .admin == "") | .path\'',
+              "pr-provision-cleanup",
+              path.dirname(lockOwner),
+              root,
+              destination,
+            ],
+            {
+              cwd: root,
+              env,
+              encoding: "utf8",
+              timeout: 10_000,
+              stdio: ["ignore", "pipe", "pipe"],
+            },
+          );
+          if (state.status === 0 && state.stdout.trimEnd() === destination) {
+            if ((await fs.realpath(worktreeRoot)) !== resolvedWorktreeRoot) {
+              throw new Error("PR worktree parent changed; retain interrupted checkout.");
+            }
+            const retained = await fs.lstat(destination);
+            if (
+              retained.dev !== reserved.dev ||
+              retained.ino !== reserved.ino ||
+              !retained.isDirectory()
+            ) {
+              throw new Error("PR worktree destination changed; retain interrupted checkout.");
+            }
+            guard.rollbackGuard();
+            assertPrAuthority();
+            try {
+              if (recursive) {
+                await fs.rm(destination, { recursive: true });
+              } else {
+                await fs.rmdir(destination);
+              }
+            } catch (error) {
+              if (
+                !recursive &&
+                ["ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "")
+              ) {
+                return;
+              }
+              throw error;
+            }
+            console.error("Removed failed PR checkout reservation.");
+          }
+        };
+        let admitted = false;
         const added = await executeGitCommand(
           root,
           ["worktree", "add", "--", destination, branch],
-          { ...gitOptions, timeoutMs: WORKTREE_CHECKOUT_TIMEOUT_MS },
-        );
+          {
+            ...gitOptions,
+            ...checkoutBudget,
+            beforeRun: () => {
+              assertCurrent();
+              admitted = true;
+            },
+          },
+        ).catch(async (error: unknown) => {
+          if (!admitted) {
+            await removeReservation(false);
+          }
+          throw error;
+        });
+        if (added.code !== 0 && added.cleanup && added.cleanup !== "uncertain") {
+          await removeReservation(
+            added.termination === "timeout" || added.termination === "signal",
+          );
+        }
+        // Git still owns hooks; keep registered checkouts, hook edits and seed refs.
         requireGitCommandOutput("git worktree add", added);
       } else {
+        // Native Git does not consume acceleration policy; keep config startup
+        // out of that entry path, including hook and sparse-checkout fallbacks.
+        const { addManagedWorktree } = await import("../../src/agents/worktrees/checkout.js");
+        const { createConfigIO } = await import("../../src/config/config.js");
+        assertCurrent();
         const added = await addManagedWorktree({
           ...guard,
-          env,
+          env: storageEnv,
           now: Date.now,
-          enabled: getRuntimeConfig().worktreeAcceleration !== false,
+          enabled: createConfigIO({ env: storageEnv }).loadConfig().worktreeAcceleration !== false,
           repoRoot: root,
           commonDir,
           worktreeRoot,
           destination,
           base: params.seed,
           branch: { mode: "existing", name: branch },
+          checkoutBudget,
           requireSpace,
           commitGuard: assertCurrent,
         });
@@ -326,10 +527,13 @@ if (isDirectRunUrl(process.argv[1], import.meta.url)) {
     }
     await provisionPrWorktree({ root, pr, seed, lockRef, ownerOid, signal: controller.signal });
   } catch (error) {
-    console.error(error instanceof Error ? error.message : String(error));
+    console.error(formatProvisionError(error));
     process.exitCode = 1;
     console.error("[pr-worktree-provision] FAILED (exit 1)");
   } finally {
+    if (advertisedCleanupGrace) {
+      writeSync(3, "phase\tcleanup-grace\t0\n");
+    }
     for (const signal of signals) {
       process.off(signal, abort);
     }

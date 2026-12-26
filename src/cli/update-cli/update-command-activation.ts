@@ -1,10 +1,10 @@
-import { UPDATE_ACTIVATION_TIMEOUT_REASON } from "../../shared/update-outcome.js";
 import {
-  ABSOLUTE_DEADLINE_EXPIRED,
-  awaitWithinDeadline,
-  scheduleAbsoluteDeadline,
-} from "../../utils/absolute-deadline.js";
-import { UpdateCommandRecoveryPendingError } from "./update-command-recovery.js";
+  GATEWAY_RESTART_REPLACEMENT_TIMEOUT_MS,
+  GATEWAY_SERVICE_STOP_TIMEOUT_MS,
+} from "../../infra/gateway-shutdown-budget.js";
+import { UpdatePreMutationError } from "../../infra/update-pre-mutation-error.js";
+import { UPDATE_ACTIVATION_TIMEOUT_REASON } from "../../shared/update-outcome.js";
+import { UpdateCommandRecoveryPendingError } from "./update-command-recovery-error.js";
 
 export class UpdateActivationTimeoutError extends UpdateCommandRecoveryPendingError {
   readonly reason = UPDATE_ACTIVATION_TIMEOUT_REASON;
@@ -17,75 +17,18 @@ export class UpdateActivationTimeoutError extends UpdateCommandRecoveryPendingEr
   }
 }
 
-/** The executor retains cancellation and settlement after its activation deadline. */
-export function createUpdateActivationDeadline() {
-  const controller = new AbortController();
-  let cancelDeadline: (() => void) | undefined;
-  let admission: { root: string; timeoutMs: number; deadlineAtMs: number } | undefined;
-  let failure: UpdateActivationTimeoutError | undefined;
-  let expire: (error: UpdateActivationTimeoutError) => void = () => {};
-  const expired = new Promise<UpdateActivationTimeoutError>((resolve) => {
-    expire = resolve;
-  });
-  const inspectDeadline = () => {
-    if (!failure && admission && Date.now() >= admission.deadlineAtMs) {
-      failure = new UpdateActivationTimeoutError(admission.root, admission.timeoutMs);
-      controller.abort(failure);
-      expire(failure);
-    }
-  };
-  const assertCurrent = () => {
-    inspectDeadline();
-    controller.signal.throwIfAborted();
-  };
-  return {
-    signal: controller.signal,
-    assertCurrent,
-    start(root: string, timeoutMs: number) {
-      assertCurrent();
-      if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-        throw new Error("Update activation requires a finite positive budget.");
-      }
-      if (admission) {
-        return;
-      }
-      admission = { root, timeoutMs, deadlineAtMs: Date.now() + timeoutMs };
-      cancelDeadline = scheduleAbsoluteDeadline(admission.deadlineAtMs, inspectDeadline);
-    },
-    async run<T>(operation: () => Promise<T>): Promise<T> {
-      const work = Promise.resolve()
-        .then(operation)
-        .then(
-          (value) => ({ value }),
-          (error: unknown) => ({ error }),
-        );
-      try {
-        const outcome = await Promise.race([work, expired]);
-        inspectDeadline();
-        const timeout = failure;
-        if (timeout) {
-          // Reuse the caller's phase budget for joining cancelled work. Expiry
-          // never supplies the process-exit evidence required to release a lease.
-          const joined = await awaitWithinDeadline(
-            () => work,
-            admission!.deadlineAtMs + timeout.timeoutMs,
-          );
-          timeout.message +=
-            joined === ABSOLUTE_DEADLINE_EXPIRED
-              ? " Cancellation did not settle within the same budget; outstanding writers retain update ownership."
-              : " The update operation returned after cancellation; any unconfirmed ownership remains retained.";
-          throw timeout;
-        }
-        if (outcome instanceof UpdateActivationTimeoutError) {
-          throw outcome;
-        }
-        if ("error" in outcome) {
-          throw outcome.error;
-        }
-        return outcome.value;
-      } finally {
-        cancelDeadline?.();
-      }
-    },
-  };
+export function assertWindowsPackageActivationBudget(
+  remainingMs: number | undefined,
+  retainedRuntimeDurationMs: number | undefined,
+): void {
+  const minimumMs =
+    (retainedRuntimeDurationMs ?? 0) +
+    GATEWAY_SERVICE_STOP_TIMEOUT_MS +
+    GATEWAY_RESTART_REPLACEMENT_TIMEOUT_MS;
+  if (remainingMs !== undefined && remainingMs < minimumMs) {
+    throw new UpdatePreMutationError(
+      "insufficient-activation-budget",
+      `Only ${Math.floor(remainingMs / 1_000)}s remain; this Windows package update needs at least ${Math.ceil(minimumMs / 1_000)}s before stopping the Gateway. The running installation was left unchanged. Retry without --timeout or with a longer overall timeout.`,
+    );
+  }
 }

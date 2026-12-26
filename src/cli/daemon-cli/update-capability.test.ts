@@ -35,15 +35,22 @@ describe("early service capability routing", () => {
           throw new Error(`Capability probe exited before responding: ${stderr}`);
         }),
       ]);
-      // The parent can still be resolving the spawned PID's start identity.
       await setTimeout(100);
       expect(stdout).not.toContain("probe returned");
       expect(child.exitCode, "Capability child exited before input admission").toBeNull();
       child.stdin.end();
       expect(await closed, stderr).toEqual([0, null]);
       expect(stdout).toBe(
-        JSON.stringify({ updateExecutor: "root-spawner-v1", targetRootBinding: true }) +
-          "\nprobe returned",
+        JSON.stringify({
+          updateExecutor: "root-spawner-v1",
+          targetRootBinding: true,
+          definitionBackup: true,
+          retainedOwnerBinding: true,
+          originalDefinitionBinding: true,
+          originalRuntimePinBinding: true,
+          ...(process.platform === "linux" ? { residentPackageStaging: true } : {}),
+          ...(process.platform === "darwin" ? { launchAgentBunRuntimeRefresh: true } : {}),
+        }) + "\nprobe returned",
       );
     } finally {
       child.kill("SIGKILL");

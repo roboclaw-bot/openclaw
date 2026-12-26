@@ -1,7 +1,9 @@
 import { createHash } from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
-import * as tar from "tar";
+import { finished } from "node:stream/promises";
+import * as tar from "tar/raw";
 import { sha256File } from "../infra/directory-durability.js";
 import { root as fsSafeRoot } from "../infra/fs-safe.js";
 import {
@@ -15,7 +17,7 @@ export { DEFAULT_WORKER_BUNDLE_ARCHIVE_LIMITS } from "./worker-bundle-limits.js"
 
 const MAX_ENTRY_PATH_LENGTH = 1024;
 const MAX_ARCHIVE_DEPTH = 64;
-const MAX_DECOMPRESSION_RATIO = 64;
+export const MAX_WORKER_BUNDLE_DECOMPRESSION_RATIO = 64;
 
 type WorkerBundleArchiveLimits = {
   maxEntries: number;
@@ -26,6 +28,7 @@ function requireArchivePath(value: string): string {
   if (
     !value ||
     value.length > MAX_ENTRY_PATH_LENGTH ||
+    value.split("/").length > MAX_ARCHIVE_DEPTH ||
     value.includes("\\") ||
     value.includes("\0") ||
     value.startsWith("/") ||
@@ -49,16 +52,30 @@ export async function readWorkerBundleArchiveManifest(
     actualSize: number;
     type: string;
     sha256?: string;
-    error?: Error;
   }> = [];
   const paths = new Set<string>();
   let expandedBytes = 0;
+  let decompressedBytes = 0;
+  let compressedBytes = 0;
+  const input = fsSync.createReadStream(tarballPath, { highWaterMark: 16 * 1024 * 1024 });
+  async function* compressedInput(): AsyncGenerator<Uint8Array> {
+    try {
+      for await (const chunk of input) {
+        compressedBytes += chunk.byteLength;
+        yield chunk;
+      }
+    } finally {
+      if (!input.closed) {
+        input.destroy();
+        await finished(input).catch(() => undefined);
+      }
+    }
+  }
   await tar.list({
-    file: tarballPath,
+    input: compressedInput(),
     strict: true,
-    maxDepth: MAX_ARCHIVE_DEPTH,
-    maxDecompressionRatio: MAX_DECOMPRESSION_RATIO,
-    onReadEntry(entry) {
+    maxDecompressionRatio: MAX_WORKER_BUNDLE_DECOMPRESSION_RATIO,
+    async onEntry(entry) {
       const entryPath = requireArchivePath(entry.path);
       if (paths.has(entryPath)) {
         throw new Error(`Duplicate worker bundle archive path: ${entryPath}`);
@@ -83,23 +100,19 @@ export async function readWorkerBundleArchiveManifest(
         type: entry.type,
       } as (typeof pending)[number];
       pending.push(item);
-      entry.on("data", (chunk: Buffer) => {
+      for await (const chunk of entry.body) {
+        decompressedBytes += chunk.byteLength;
+        if (decompressedBytes > MAX_WORKER_BUNDLE_DECOMPRESSION_RATIO * compressedBytes) {
+          throw new Error("Worker bundle archive exceeds its decompression ratio limit");
+        }
         item.actualSize += chunk.byteLength;
         hash.update(chunk);
-      });
-      entry.on("end", () => {
-        item.sha256 = hash.digest("hex");
-      });
-      entry.on("error", (error) => {
-        item.error = error instanceof Error ? error : new Error(String(error));
-      });
+      }
+      item.sha256 = hash.digest("hex");
     },
   });
   return pending
     .map((entry): WorkerBundleHashEntry => {
-      if (entry.error) {
-        throw entry.error;
-      }
       if (
         entry.type !== "File" ||
         entry.mode === undefined ||
@@ -147,7 +160,6 @@ export async function readWorkerBundleDirectoryManifest(params: {
       if (!stats.isFile()) {
         throw new Error(`Worker bundle contains an unsupported entry: ${relative}`);
       }
-      // Keep literal inventory names such as "~/worker.mjs" from expanding to the home directory.
       const opened = await root.open(absolute, { symlinks: "reject", hardlinks: "allow" });
       try {
         totalBytes += opened.stat.size;
@@ -200,7 +212,7 @@ export async function extractWorkerBundleArchive(params: {
     chmod: true,
     processUmask: 0o077,
     maxDepth: MAX_ARCHIVE_DEPTH,
-    maxDecompressionRatio: MAX_DECOMPRESSION_RATIO,
+    maxDecompressionRatio: MAX_WORKER_BUNDLE_DECOMPRESSION_RATIO,
     filter: (entryPath) => allowed.has(entryPath),
   });
   const extracted = await readWorkerBundleDirectoryManifest({

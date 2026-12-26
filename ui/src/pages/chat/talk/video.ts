@@ -1,4 +1,5 @@
-// Control UI chat module owns bounded camera-frame capture for realtime Talk transports.
+import { raceWithTimeout } from "@openclaw/retry";
+import { listen } from "../../../lib/reactive/listener.ts";
 
 export type RealtimeTalkVideoFrame = {
   data: string;
@@ -11,6 +12,7 @@ export async function captureRealtimeTalkVideoFrame(
   video: HTMLVideoElement | null,
   maxMessageSize: number,
   buildMessage: (frame: RealtimeTalkVideoFrame) => unknown,
+  bounds = { width: 1280, height: 720 },
 ): Promise<RealtimeTalkVideoFrame> {
   if (!video?.srcObject) {
     throw new Error("Camera preview is unavailable");
@@ -25,7 +27,7 @@ export async function captureRealtimeTalkVideoFrame(
   ) {
     throw new Error("Camera frame has no image data");
   }
-  let scale = Math.min(1, 1280 / video.videoWidth, 720 / video.videoHeight);
+  let scale = Math.min(1, bounds.width / video.videoWidth, bounds.height / video.videoHeight);
   const canvas = document.createElement("canvas");
   const context = canvas.getContext("2d");
   if (!context) {
@@ -52,30 +54,14 @@ export async function captureRealtimeTalkVideoFrame(
   throw new Error("Camera frame is too large for the Realtime connection");
 }
 
-function waitForRealtimeTalkVideoData(video: HTMLVideoElement): Promise<void> {
-  return new Promise((resolve, reject) => {
-    let timeout: ReturnType<typeof globalThis.setTimeout> | undefined;
-    const finish = (error?: Error) => {
-      if (timeout === undefined) {
-        return;
-      }
-      globalThis.clearTimeout(timeout);
-      timeout = undefined;
-      video.removeEventListener("loadeddata", onData);
-      if (error) {
-        reject(error);
-      } else {
-        resolve();
-      }
-    };
-    const onData = () => finish();
-    timeout = globalThis.setTimeout(
-      () => finish(new Error("Camera preview did not become ready")),
-      5_000,
-    );
-    video.addEventListener("loadeddata", onData);
-    if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
-      finish();
-    }
-  });
+async function waitForRealtimeTalkVideoData(video: HTMLVideoElement): Promise<void> {
+  const ready = Promise.withResolvers<void>();
+  const removeListener = listen(video, "loadeddata", () => ready.resolve());
+  try {
+    await raceWithTimeout(ready.promise, 5_000, () => {
+      throw new Error("Camera preview did not become ready");
+    });
+  } finally {
+    removeListener();
+  }
 }

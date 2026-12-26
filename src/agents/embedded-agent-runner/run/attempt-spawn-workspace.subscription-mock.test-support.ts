@@ -2,40 +2,33 @@ import type {
   MessagingToolSend,
   MessagingToolSourceReplyPayload,
 } from "../../embedded-agent-messaging.types.js";
-import { buildToolLifecycleErrorResult } from "../../embedded-agent-tool-results.js";
+import {
+  buildToolLifecycleErrorResult,
+  prepareToolResult,
+} from "../../embedded-agent-tool-results.js";
 
 type SubscriptionMock = ReturnType<
   typeof import("../../embedded-agent-subscribe.js").subscribeEmbeddedAgentSession
 >;
 
 export function createSubscriptionMock(): SubscriptionMock {
-  // Minimal subscription surface for runEmbeddedAttempt tests; individual tests
-  // override only the lifecycle method they need.
   return {
     assistantTexts: [] as string[],
     answerSegments: [] as SubscriptionMock["answerSegments"],
     getCurrentAttemptAssistant: () => undefined,
+    hasSuccessfulModelResponse: () => false,
+    getLastAssistantMessageStartIndex: () => 0,
     getLastAssistantTextMessageIndex: () => undefined,
+    getKeptAnswer: () => undefined,
     getLatestMcpAppChannelView: () => undefined,
     getLatestMcpConnectAction: () => undefined,
     toolMetas: [] as SubscriptionMock["toolMetas"],
-    runToolLifecycle: async <T>(toolParams: {
-      args: unknown;
-      replaySafe?: boolean;
-      execute: (onImplementationStart: () => void) => Promise<T>;
-      onTerminal?: (terminal: {
-        result: unknown;
-        isError: boolean;
-        executedArguments: unknown;
-        effectReceipt: {
-          state: "read_completed" | "failed_no_effect" | "mutation_committed" | "uncertain";
-        };
-      }) => void | Promise<void>;
-    }) => {
+    runToolLifecycle: async (toolParams) => {
       try {
         const result = await toolParams.execute(() => undefined);
         await toolParams.onTerminal?.({
           result,
+          readSanitizedResult: prepareToolResult(result),
           isError: false,
           executedArguments: structuredClone(toolParams.args),
           effectReceipt: {
@@ -44,8 +37,10 @@ export function createSubscriptionMock(): SubscriptionMock {
         });
         return result;
       } catch (error) {
+        const result = buildToolLifecycleErrorResult(error);
         await toolParams.onTerminal?.({
-          result: buildToolLifecycleErrorResult(error),
+          result,
+          readSanitizedResult: prepareToolResult(result),
           isError: true,
           executedArguments: structuredClone(toolParams.args),
           effectReceipt: {
@@ -66,7 +61,7 @@ export function createSubscriptionMock(): SubscriptionMock {
     getMessagingToolSentTargets: () => [] as MessagingToolSend[],
     getMessagingToolSourceReplyPayloads: () => [] as MessagingToolSourceReplyPayload[],
     getSourceReplyDelivered: () => undefined,
-    getHeartbeatToolResponse: () => undefined,
+    getSourceReplyDeliveryState: () => undefined,
     getPendingToolMediaReply: () => null,
     getToolAutoDeliveryMediaUrls: () => [] as string[],
     hasToolMediaBlockReply: () => false,

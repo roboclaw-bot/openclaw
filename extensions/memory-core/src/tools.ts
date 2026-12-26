@@ -1,22 +1,19 @@
 import {
   resolveMemorySearchStaleness,
-  stripMemoryAnnotationCarriers,
   type MemorySearchDeadlineControl,
   type MemorySource,
 } from "openclaw/plugin-sdk/memory-core-host-engine-storage";
 import {
   asToolParamsRecord,
   jsonResult,
+  memoryRecallResult,
+  normalizeMemoryArtifactRelativePath,
   readFiniteNumberParam,
   readPositiveIntegerParam,
   readStringParam,
-  resolveMemoryDreamingPluginConfig,
-  resolveRuntimeConfigCacheKey,
-  type MemoryCorpusSearchResult,
-  type OpenClawConfig,
 } from "openclaw/plugin-sdk/memory-core-host-runtime-core";
 import type { MemorySearchResult } from "openclaw/plugin-sdk/memory-core-host-runtime-files";
-import { resolveMemoryDreamingConfig } from "openclaw/plugin-sdk/memory-core-host-status";
+import { raceWithTimeout } from "openclaw/plugin-sdk/time-runtime";
 import {
   attemptMemoryCorpus,
   composeMemoryCorpusMetadata,
@@ -26,7 +23,7 @@ import {
   type MemoryCorpusAttempt,
   type MemoryCorpusFailure,
 } from "./memory-corpus.js";
-import { executeMemoryReadResult, executeWikiMemoryReadResult } from "./memory-read-tool.js";
+import { executeMemoryReadResult } from "./memory-read-tool.js";
 import {
   buildPausedMemoryIndexUnavailableResult,
   executeMemorySearchToolQuery,
@@ -39,12 +36,12 @@ import {
 import {
   DEFAULT_MEMORY_SEARCH_TIMEOUT_MS,
   resolveMemorySearchAbortError,
-  runMemorySearchWithDeadline,
 } from "./memory/search-deadline.js";
 import {
-  decorateCitations,
+  buildMemorySearchPresentation,
   resolveMemoryCitationsMode,
   shouldIncludeCitations,
+  type MemorySearchToolResult,
 } from "./tools.citations.js";
 import {
   buildMemorySearchUnavailableResult,
@@ -53,7 +50,6 @@ import {
   loadMemoryToolRuntime,
 } from "./tools.shared.js";
 
-type MemorySearchToolResult = MemorySearchResult | MemoryCorpusSearchResult;
 type MemoryManagerContext = Awaited<ReturnType<typeof getMemoryManagerContextWithPurpose>>;
 type ActiveMemoryManagerContext = Extract<MemoryManagerContext, { manager: unknown }>;
 type MemorySearchToolQueryDebug = NonNullable<
@@ -61,7 +57,6 @@ type MemorySearchToolQueryDebug = NonNullable<
 >;
 type PrimaryMemorySearchValue = {
   results: MemorySearchResult[];
-  workspaceDir?: string;
   provider?: string;
   model?: string;
   fallback?: unknown;
@@ -74,17 +69,8 @@ type PrimaryMemorySearchValue = {
 
 const MEMORY_SEARCH_TOOL_COOLDOWN_MS = 60_000;
 
-const memorySearchToolCooldowns = new Map<
-  string,
-  MemoryCorpusFailure & { until: number; configKey: string }
->();
+const memorySearchToolCooldowns = new Map<string, MemoryCorpusFailure & { until: number }>();
 
-/**
- * Validate the model-authored corpus argument against the tool's closed enum.
- * Provider tool schemas do not guarantee enum enforcement; an unknown corpus
- * must fail closed instead of falling through to an unrestricted search that
- * could surface recall-only indexed transcripts.
- */
 function readCorpusParam<T extends string>(
   rawParams: Record<string, unknown>,
   allowed: readonly T[],
@@ -99,34 +85,22 @@ function readCorpusParam<T extends string>(
   throw new Error(`corpus must be one of: ${allowed.join(", ")}`);
 }
 
-function readMemorySearchToolCooldown(
-  key: string,
-  cfg: OpenClawConfig,
-): MemoryCorpusFailure | undefined {
+function readMemorySearchToolCooldown(key: string): MemoryCorpusFailure | undefined {
   const entry = memorySearchToolCooldowns.get(key);
   if (!entry) {
     return undefined;
   }
-  // Failed searches pause retries only for the configuration that produced them.
-  if (entry.until <= Date.now() || entry.configKey !== resolveRuntimeConfigCacheKey(cfg)) {
+  const { until, ...failure } = entry;
+  if (until <= performance.now()) {
     memorySearchToolCooldowns.delete(key);
     return undefined;
   }
-  return {
-    error: entry.error,
-    deadline: entry.deadline,
-    ...(entry.code ? { code: entry.code } : {}),
-  };
+  return failure;
 }
 
-function recordMemorySearchToolCooldown(
-  key: string,
-  cfg: OpenClawConfig,
-  failure: MemoryCorpusFailure,
-): void {
+function recordMemorySearchToolCooldown(key: string, failure: MemoryCorpusFailure): void {
   memorySearchToolCooldowns.set(key, {
-    until: Date.now() + MEMORY_SEARCH_TOOL_COOLDOWN_MS,
-    configKey: resolveRuntimeConfigCacheKey(cfg),
+    until: performance.now() + MEMORY_SEARCH_TOOL_COOLDOWN_MS,
     ...failure,
   });
 }
@@ -137,13 +111,7 @@ export const testing = {
   },
 } as const;
 
-function isActiveMemoryManagerContext(
-  context: MemoryManagerContext | null,
-): context is ActiveMemoryManagerContext {
-  return context !== null && "manager" in context;
-}
-
-async function closeMemoryManagers(
+async function closeMemoryManagersWithBoundedWait(
   managers: Iterable<ActiveMemoryManagerContext["manager"]>,
   parentSignal?: AbortSignal,
 ): Promise<void> {
@@ -151,19 +119,23 @@ async function closeMemoryManagers(
   if (pending.length === 0) {
     return;
   }
-  try {
-    await runMemorySearchWithDeadline({
-      timeoutMs: DEFAULT_MEMORY_SEARCH_TIMEOUT_MS,
-      parentSignal,
-      run: async () => {
-        await Promise.allSettled(pending);
+  if (parentSignal?.aborted) {
+    throw resolveMemorySearchAbortError(parentSignal);
+  }
+  await raceWithTimeout(
+    Promise.allSettled(pending),
+    DEFAULT_MEMORY_SEARCH_TIMEOUT_MS,
+    () => undefined,
+    {
+      ref: false,
+      signal: parentSignal,
+      onAbort: (signal) => {
+        throw resolveMemorySearchAbortError(signal);
       },
-    });
-  } catch (error) {
-    if (parentSignal?.aborted) {
-      throw error;
-    }
-    // Search results should not be hidden by best-effort transient cleanup.
+    },
+  );
+  if (parentSignal?.aborted) {
+    throw resolveMemorySearchAbortError(parentSignal);
   }
 }
 
@@ -174,8 +146,6 @@ function mergeRankedMemorySearchToolStreams(
   const merged: MemorySearchToolResult[] = [];
   let memoryIndex = 0;
   let supplementIndex = 0;
-  // Each backend owns its ranking. Memory scores intentionally omit some
-  // precedence facts, so compare only stream heads and never reorder a stream.
   while (memoryIndex < memoryResults.length && supplementIndex < supplementResults.length) {
     const memory = memoryResults[memoryIndex];
     const supplement = supplementResults[supplementIndex];
@@ -251,7 +221,6 @@ export function createMemorySearchTool(options: MemoryToolOptions) {
           "all",
           "sessions",
         ]);
-        // The trusted runtime chooses the recall corpus; model-authored arguments cannot broaden it.
         const requestedCorpus =
           options.conversationRecall?.corpus === "sessions" ? "sessions" : modelRequestedCorpus;
         if (
@@ -260,15 +229,15 @@ export function createMemorySearchTool(options: MemoryToolOptions) {
           !settings.searchSources.includes("sessions")
         ) {
           return jsonResult(
-            buildMemorySearchUnavailableResult("Session transcript search is not enabled.", {
-              warning: "Session transcript search is unavailable for this agent.",
+            buildMemorySearchUnavailableResult("Chat history search is not enabled.", {
+              warning: "Chat history search is unavailable for this agent.",
               action:
                 'If an exact session-history capability is available for this run, use it. Otherwise, ask the operator to enable semantic session search by enabling memory.search.experimental.sessionMemory and adding "sessions" to memory.search.sources.',
             }),
           );
         }
         const cooldown =
-          requestedCorpus === "wiki" ? undefined : readMemorySearchToolCooldown(agentId, cfg);
+          requestedCorpus === "wiki" ? undefined : readMemorySearchToolCooldown(agentId);
         const toolStartedAt = Date.now();
         const searchesMemory = requestedCorpus !== "wiki";
         const searchesWiki = requestedCorpus === "wiki" || requestedCorpus === "all";
@@ -279,10 +248,17 @@ export function createMemorySearchTool(options: MemoryToolOptions) {
         const rebuildNotices: Array<() => string | undefined> = [];
         const readRebuildWarning = () =>
           [...new Set(rebuildNotices.map((read) => read()).filter(Boolean))].join(" ") || undefined;
-        const trackMemoryManager = (context: MemoryManagerContext): MemoryManagerContext => {
-          if (memoryManagerPurpose === "cli" && isActiveMemoryManagerContext(context)) {
+        const acquireMemoryManager = async (): Promise<MemoryManagerContext> => {
+          const context = await getMemoryManagerContextWithPurpose({
+            cfg,
+            agentId,
+            purpose: memoryManagerPurpose,
+            acquireLocalService: options.acquireLocalService,
+            runInBackgroundContext: options.runInBackgroundContext,
+          });
+          if (memoryManagerPurpose === "cli" && "manager" in context) {
             if (cleanupStarted) {
-              void closeMemoryManagers([context.manager]);
+              void closeMemoryManagersWithBoundedWait([context.manager]);
             } else {
               memoryManagersToClose.add(context.manager);
             }
@@ -298,24 +274,15 @@ export function createMemorySearchTool(options: MemoryToolOptions) {
           }
           let partial: Awaited<ReturnType<typeof executeMemorySearchToolQuery>> | null = null;
           let acceptingPartial = true;
-          const attempted = await attemptMemoryCorpus<Awaited<
-            ReturnType<typeof executeMemorySearchToolQuery>
-          > | null>({
-            corpus: "memory",
+          const attempted = await attemptMemoryCorpus({
             signal,
-            unavailableValue: null,
             getPartialValue: () => (partial?.rawResults.length ? partial : null),
             run: async () => {
-              const memory = trackMemoryManager(
-                await getMemoryManagerContextWithPurpose({
-                  cfg,
-                  agentId,
-                  purpose: memoryManagerPurpose,
-                  acquireLocalService: options.acquireLocalService,
-                }),
-              );
+              const memory = await acquireMemoryManager();
               if ("error" in memory) {
-                throw new Error(memory.error ?? "memory search unavailable");
+                throw Object.assign(new Error(memory.error ?? "memory search unavailable"), {
+                  code: memory.code,
+                });
               }
               signal.throwIfAborted();
               const explicitSources: MemorySource[] | undefined =
@@ -328,19 +295,6 @@ export function createMemorySearchTool(options: MemoryToolOptions) {
               return await executeMemorySearchToolQuery({
                 onRebuildNotice: (read) => rebuildNotices.push(read),
                 initialManager: { manager: memory.manager, managerMs: memory.debug?.managerMs },
-                refreshManager: async () => {
-                  const refreshed = trackMemoryManager(
-                    await getMemoryManagerContextWithPurpose({
-                      cfg,
-                      agentId,
-                      purpose: memoryManagerPurpose,
-                      acquireLocalService: options.acquireLocalService,
-                    }),
-                  );
-                  return "error" in refreshed
-                    ? null
-                    : { manager: refreshed.manager, managerMs: refreshed.debug?.managerMs };
-                },
                 query: {
                   text: query,
                   resultLimit: maxResults ?? settings.query.maxResults,
@@ -375,9 +329,12 @@ export function createMemorySearchTool(options: MemoryToolOptions) {
                     error: attempted.error,
                     deadline: attempted.deadline,
                     ...(attempted.code ? { code: attempted.code } : {}),
+                    ...(attempted.billingInactive ? { billingInactive: true } : {}),
                   }
                 : { error: "memory search unavailable", deadline: false };
-            recordMemorySearchToolCooldown(agentId, cfg, failure);
+            if (!failure.deadline) {
+              recordMemorySearchToolCooldown(agentId, failure);
+            }
             return {
               corpus: "memory",
               outcome: "unavailable",
@@ -411,7 +368,6 @@ export function createMemorySearchTool(options: MemoryToolOptions) {
             ...attempted,
             value: {
               results: executed.rawResults,
-              workspaceDir: status.workspaceDir,
               provider: status.provider,
               model: status.model,
               fallback: status.fallback,
@@ -441,7 +397,6 @@ export function createMemorySearchTool(options: MemoryToolOptions) {
                   ? runMemoryCorpusDeadline({
                       operation: "memory_search",
                       parentSignal: callerSignal,
-                      // Managed memory readiness must not extend concurrent wiki work.
                       run: (wikiSignal) =>
                         searchMemoryCorpusSupplements({
                           query,
@@ -463,11 +418,11 @@ export function createMemorySearchTool(options: MemoryToolOptions) {
                       agentId,
                       deadline: memory.deadline,
                       code: memory.code,
+                      billingInactive: memory.billingInactive,
                     }),
                 );
               }
               const wikiResults = wiki?.outcome === "not-registered" ? [] : (wiki?.value ?? []);
-              // Primary results already own their configured limit; only wiki/all need aggregation.
               const results = searchesWiki
                 ? mergeMemorySearchCorpusResults({
                     memoryResults: memoryValue?.results ?? [],
@@ -476,45 +431,18 @@ export function createMemorySearchTool(options: MemoryToolOptions) {
                     balanceCorpora: requestedCorpus === "all",
                   })
                 : (memoryValue?.results ?? []);
-              // Preserve primary object identity through blending: only evidence
-              // actually returned to the model earns a recall signal.
               const surfaced = new Set(results);
               const recalled = (memoryValue?.results ?? []).filter((result) =>
                 surfaced.has(result),
               );
               const citationsMode = resolveMemoryCitationsMode(cfg);
-              const decorated = decorateCitations(
-                recalled.map((result) => ({
-                  ...result,
-                  corpus: result.source,
-                  snippet: stripMemoryAnnotationCarriers(result.snippet),
-                })),
+              const presentation = buildMemorySearchPresentation(
+                recalled,
                 shouldIncludeCitations({
                   mode: citationsMode,
                   sessionKey: options.agentSessionKey,
                 }),
               );
-              const presentation = new Map<MemorySearchToolResult, MemorySearchResult>(
-                recalled.map((result, index) => [result, decorated[index]!]),
-              );
-              const dreaming = resolveMemoryDreamingConfig({
-                pluginConfig: resolveMemoryDreamingPluginConfig(cfg),
-                cfg,
-              });
-              if ((memory?.outcome === "ok" || memory?.outcome === "partial") && dreaming.enabled) {
-                const recall = {
-                  workspaceDir: memoryValue?.workspaceDir,
-                  query,
-                  results: recalled,
-                  nowMs: Date.now(),
-                  timezone: dreaming.timezone,
-                };
-                void import("./short-term-promotion-record.js")
-                  .then(({ recordShortTermRecalls }) => recordShortTermRecalls(recall))
-                  .catch(() => {
-                    // Gateway recall persistence stays off the reply latency path.
-                  });
-              }
               const attempts = [
                 ...((requestedCorpus === "all" || memory?.outcome === "partial") && memory
                   ? [memory]
@@ -531,7 +459,7 @@ export function createMemorySearchTool(options: MemoryToolOptions) {
                 ...(recovery?.warning ? [recovery.warning] : []),
                 ...(memory?.outcome === "partial"
                   ? [
-                      "Only memory-file keyword matches are included; semantic memory retrieval did not finish within the search time limit. Session transcript results are not included.",
+                      "Only memory-file keyword matches are included; semantic memory retrieval did not finish within the search time limit. Chat history results are not included.",
                     ]
                   : []),
               ]);
@@ -543,7 +471,7 @@ export function createMemorySearchTool(options: MemoryToolOptions) {
                     outsideSearchMs: Math.max(0, elapsed - memoryValue.debug.searchMs),
                   }
                 : undefined;
-              return jsonResult({
+              const response = {
                 results: results.map((result) => presentation.get(result) ?? result),
                 provider: memoryValue?.provider,
                 model: memoryValue?.model,
@@ -553,10 +481,20 @@ export function createMemorySearchTool(options: MemoryToolOptions) {
                 ...staleness,
                 ...(attempts.length > 0 || memoryValue?.automaticRebuildWarning ? metadata : {}),
                 ...(memory?.outcome === "partial" ? { partial: true } : {}),
-                // Another corpus can succeed while primary memory still needs repair.
                 ...(recovery?.action ? { action: recovery.action } : {}),
                 debug,
-              });
+              };
+              const untrusted = recalled.some(
+                (hit) =>
+                  hit.source === "memory" &&
+                  hit.provenance?.originClass === "untrusted" &&
+                  normalizeMemoryArtifactRelativePath(hit.path),
+              );
+              const result = memoryRecallResult(response, untrusted);
+              result.content = [
+                { type: "text", text: JSON.stringify({ ...response, debug: undefined }) },
+              ];
+              return result;
             },
           });
         } catch (error) {
@@ -564,8 +502,8 @@ export function createMemorySearchTool(options: MemoryToolOptions) {
             throw resolveMemorySearchAbortError(callerSignal);
           }
           const failed = unavailableMemoryCorpus("memory", null, error);
-          if (requestedCorpus !== "wiki") {
-            recordMemorySearchToolCooldown(agentId, cfg, failed);
+          if (requestedCorpus !== "wiki" && !failed.deadline) {
+            recordMemorySearchToolCooldown(agentId, failed);
           }
           return jsonResult(
             buildMemorySearchUnavailableResult(failed.error, {
@@ -573,16 +511,15 @@ export function createMemorySearchTool(options: MemoryToolOptions) {
               agentId,
               deadline: failed.deadline,
               code: failed.code,
+              billingInactive: failed.billingInactive,
             }),
           );
         } finally {
           cleanupStarted = true;
           if (searchSignal?.aborted) {
-            // Admitted searches retain their leases until they settle; teardown
-            // must not add another cleanup timeout to an already expired reply.
-            void closeMemoryManagers(memoryManagersToClose);
+            void closeMemoryManagersWithBoundedWait(memoryManagersToClose);
           } else {
-            await closeMemoryManagers(memoryManagersToClose, callerSignal);
+            await closeMemoryManagersWithBoundedWait(memoryManagersToClose, callerSignal);
           }
         }
       },
@@ -602,19 +539,15 @@ export function createMemoryGetTool(options: MemoryToolOptions) {
         const lines = readPositiveIntegerParam(rawParams, "lines");
         const requestedCorpus = readCorpusParam(rawParams, ["memory", "wiki", "all"]);
         const { readAgentMemoryFile } = await loadMemoryToolRuntime();
-        if (requestedCorpus === "wiki") {
-          return await executeWikiMemoryReadResult({
-            relPath,
-            from: from ?? undefined,
-            lines: lines ?? undefined,
-            agentId,
-            agentSessionKey: options.agentSessionKey,
-            sandboxed: options.sandboxed,
-            requestedCorpus,
-            signal: callerSignal,
-          });
-        }
         return await executeMemoryReadResult({
+          relPath,
+          from: from ?? undefined,
+          lines: lines ?? undefined,
+          agentId,
+          agentSessionKey: options.agentSessionKey,
+          sandboxed: options.sandboxed,
+          requestedCorpus,
+          signal: callerSignal,
           read: async () =>
             await readAgentMemoryFile({
               cfg,
@@ -623,14 +556,6 @@ export function createMemoryGetTool(options: MemoryToolOptions) {
               from: from ?? undefined,
               lines: lines ?? undefined,
             }),
-          requestedCorpus,
-          relPath,
-          from: from ?? undefined,
-          lines: lines ?? undefined,
-          agentId,
-          agentSessionKey: options.agentSessionKey,
-          sandboxed: options.sandboxed,
-          signal: callerSignal,
         });
       },
   });

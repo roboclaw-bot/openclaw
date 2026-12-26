@@ -1,8 +1,13 @@
-/** Plugin node-host bridge for loading plugin registry commands and dispatching node capabilities. */
 import { asOptionalRecord as normalizeRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import type { NodePluginToolDescriptor } from "../../packages/gateway-protocol/src/schema/nodes.js";
+import { getRuntimeConfig } from "../config/config.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { throwIfSettledRejected } from "../infra/error-graph-internal.js";
+import { assertCurrentUsageAuthorization } from "../infra/exec-approvals-authorization.kernel.js";
+import { prepareExecApprovalsCurrentRead } from "../infra/exec-approvals-store.js";
+import { createExecApprovalPolicySnapshot } from "../infra/exec-approvals.js";
+import { logDebug } from "../logger.js";
 import {
   parseComputerUseCapabilityDescriptor,
   type ComputerUseCapabilityDescriptor,
@@ -11,7 +16,10 @@ import type {
   PluginNodeHostCommandRegistration,
   PluginRegistry,
 } from "../plugins/registry-types.js";
-import { getActivePluginRegistry } from "../plugins/runtime.js";
+import {
+  getActivePluginRegistry,
+  prepareActivePluginRegistryShutdown,
+} from "../plugins/runtime.js";
 import { withPluginRuntimeRegistryScope } from "../plugins/runtime/gateway-request-scope.js";
 import type {
   OpenClawPluginNodeHostCommandAvailabilityContext,
@@ -19,15 +27,10 @@ import type {
   PluginLogger,
 } from "../plugins/types.js";
 import type { OpenClawPluginNodeHostCommandContext } from "../plugins/types.node-host.js";
+import { parseAgentSessionKey } from "../routing/session-key.js";
 import { createLazyRuntimeModule } from "../shared/lazy-runtime.js";
-import { preparePluginExecAuthorization } from "./plugin-exec-policy.js";
-
-/**
- * Plugin node-host command registry bridge.
- *
- * Node hosts load the active plugin registry, expose registered capabilities
- * and commands, and dispatch incoming node-host commands by exact command id.
- */
+import { captureOpenClawStateWorkerContext } from "../state/openclaw-state-worker-context.js";
+import { resolveNodeExecConfigPolicy } from "./exec-policy.js";
 
 const loadPluginRegistryLoaderModule = createLazyRuntimeModule(
   () => import("../plugins/loader.js"),
@@ -38,7 +41,6 @@ function resolveNodeHostPluginRegistry() {
   return nodeHostPluginRegistry ?? getActivePluginRegistry() ?? undefined;
 }
 
-/** Ensure plugin registry data is loaded before node-host command dispatch. */
 export async function ensureNodeHostPluginRegistry(params: {
   config: OpenClawConfig;
   env?: NodeJS.ProcessEnv;
@@ -53,8 +55,7 @@ export async function ensureNodeHostPluginRegistry(params: {
     onlyPluginIds: params.onlyPluginIds,
     logger: params.logger,
   });
-  // Resolve this registry's native readiness before publishing the first manifest.
-  // No process-wide preparation cache: a replacement registry owns fresh resources.
+  await prepareActivePluginRegistryShutdown();
   await withPluginRuntimeRegistryScope(registry, async () => {
     const prepare = new Set(
       registry.nodeHostCommands
@@ -72,31 +73,21 @@ export async function ensureNodeHostPluginRegistry(params: {
   nodeHostPluginRegistry = registry;
 }
 
-/** List registered node-host capabilities and command ids in deterministic order. */
 export function listRegisteredNodeHostCapsAndCommands(
   context: OpenClawPluginNodeHostCommandAvailabilityContext,
-  options: { includeDuplex?: boolean; commandAllowlist?: ReadonlySet<string> } = {},
-): {
-  caps: string[];
-  commands: string[];
-  computerUse?: ComputerUseCapabilityDescriptor;
-  nodePluginTools: NodePluginToolDescriptor[];
-} {
+  options: { commandAllowlist?: ReadonlySet<string> } = {},
+) {
   const registry = resolveNodeHostPluginRegistry();
   return withPluginRuntimeRegistryScope(registry, () => {
     const caps = new Set<string>();
     const commands = new Set<string>();
     let computerUse: ComputerUseCapabilityDescriptor | undefined;
+    let readsLocalAgentSessions = false;
     const nodePluginTools = new Map<string, NodePluginToolDescriptor>();
     for (const entry of registry?.nodeHostCommands ?? []) {
       if (options.commandAllowlist && !options.commandAllowlist.has(entry.command.command)) {
         continue;
       }
-      if (entry.command.duplex === true && options.includeDuplex === false) {
-        continue;
-      }
-      // Availability belongs to the node-local plugin. Gateway policy still keeps
-      // the command registered so a differently configured remote node can expose it.
       if (entry.command.isAvailable?.(context) === false) {
         continue;
       }
@@ -104,6 +95,7 @@ export function listRegisteredNodeHostCapsAndCommands(
         caps.add(entry.command.cap);
       }
       commands.add(entry.command.command);
+      readsLocalAgentSessions ||= entry.command.readsLocalAgentSessions === true;
       if (!options.commandAllowlist && entry.command.computerUse) {
         computerUse = parseComputerUseCapabilityDescriptor(entry.command.computerUse(context));
       }
@@ -116,6 +108,7 @@ export function listRegisteredNodeHostCapsAndCommands(
       caps: [...caps].toSorted((left, right) => left.localeCompare(right)),
       commands: [...commands].toSorted((left, right) => left.localeCompare(right)),
       ...(computerUse ? { computerUse } : {}),
+      ...(readsLocalAgentSessions ? { readsLocalAgentSessions } : {}),
       nodePluginTools: [...nodePluginTools.values()].toSorted(
         (left, right) =>
           left.pluginId.localeCompare(right.pluginId) || left.name.localeCompare(right.name),
@@ -124,36 +117,49 @@ export function listRegisteredNodeHostCapsAndCommands(
   });
 }
 
-/** Watch plugin-owned availability inputs that can change during this process. */
 export function watchRegisteredNodeHostCommandAvailability(
   context: OpenClawPluginNodeHostCommandAvailabilityContext,
   onChange: () => void,
   commandAllowlist?: ReadonlySet<string>,
-): () => void {
+): () => Promise<void> {
   const registry = resolveNodeHostPluginRegistry();
-  const cleanups: Array<() => void> = [];
+  let cleanups: Array<() => void | Promise<void>> = [];
+  let stopped = false;
+  let stopping: Promise<void> | undefined;
   withPluginRuntimeRegistryScope(registry, () => {
     for (const entry of registry?.nodeHostCommands ?? []) {
       if (commandAllowlist && !commandAllowlist.has(entry.command.command)) {
         continue;
       }
-      const cleanup = entry.command.watchAvailability?.(context, () =>
-        withPluginRuntimeRegistryScope(registry, onChange),
-      );
+      const cleanup = entry.command.watchAvailability?.(context, () => {
+        if (!stopped) {
+          withPluginRuntimeRegistryScope(registry, onChange);
+        }
+      });
       if (cleanup) {
         cleanups.push(cleanup);
       }
     }
   });
-  return () =>
-    withPluginRuntimeRegistryScope(registry, () => {
-      for (const cleanup of cleanups.splice(0)) {
-        cleanup();
-      }
-    });
+  return () => {
+    stopped = true;
+    return (stopping ??= Promise.resolve()
+      .then(async () => {
+        const results = await Promise.allSettled(
+          cleanups.map(async (cleanup) =>
+            withPluginRuntimeRegistryScope(registry, () => cleanup()),
+          ),
+        );
+        cleanups = cleanups.filter((_cleanup, index) => results[index]?.status === "rejected");
+        throwIfSettledRejected(results, "node-host watcher cleanup failed");
+      })
+      .catch((error: unknown) => {
+        stopping = undefined;
+        throw error;
+      }));
+  };
 }
 
-/** Release plugin command state before a reconnected Gateway can invoke it again. */
 export async function notifyRegisteredNodeHostCommandDisconnect(): Promise<void> {
   const registry = resolveNodeHostPluginRegistry();
   const callbacks = new Set(
@@ -180,8 +186,26 @@ export async function notifyRegisteredNodeHostCommandDisconnect(): Promise<void>
   });
 }
 
-function isProviderSafeToolName(value: string): boolean {
-  return /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(value);
+export function hasRegisteredNodeHostCommandActiveWork(): boolean {
+  const registry = resolveNodeHostPluginRegistry();
+  return withPluginRuntimeRegistryScope(registry, () => {
+    for (const entry of registry?.nodeHostCommands ?? []) {
+      try {
+        if (entry.command.hasActiveWork?.() !== false) {
+          if (!entry.command.hasActiveWork) {
+            logDebug(
+              `node-host: ${entry.pluginId}/${entry.command.command} has no idle hook; auto-update deferred`,
+            );
+          }
+          return true;
+        }
+      } catch (error) {
+        logDebug(`node-host: plugin work state unavailable: ${String(error)}`);
+        return true;
+      }
+    }
+    return false;
+  });
 }
 
 function buildNodePluginToolDescriptor(
@@ -193,7 +217,7 @@ function buildNodePluginToolDescriptor(
   }
   const name = normalizeOptionalString(agentTool.name) ?? "";
   const description = normalizeOptionalString(agentTool.description) ?? "";
-  if (!isProviderSafeToolName(name) || !description) {
+  if (!/^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(name) || !description) {
     return null;
   }
   const mcpServer = normalizeOptionalString(agentTool.mcp?.server) ?? "";
@@ -212,7 +236,6 @@ function buildNodePluginToolDescriptor(
   };
 }
 
-/** Invoke a registered node-host plugin command, or return null for unknown commands. */
 export async function invokeRegisteredNodeHostCommand(
   command: string,
   paramsJSON?: string | null,
@@ -245,22 +268,69 @@ export async function invokeRegisteredNodeHostCommand(
       throw new Error("node plugin invocation authority is closed");
     }
   };
-  const invokeContext = context
-    ? {
-        ...context,
-        prepareExecAuthorization: (source: "human-approved" | "session-full") =>
-          preparePluginExecAuthorization({
-            source,
-            command,
-            sessionKey: context.sessionKey,
-            assertActive,
-          }),
-      }
-    : undefined;
   try {
+    const readCurrent = context
+      ? await prepareExecApprovalsCurrentRead(captureOpenClawStateWorkerContext()).catch(
+          (error: unknown) => () => {
+            throw error;
+          },
+        )
+      : undefined;
+    const invokeContext =
+      context && readCurrent
+        ? {
+            ...context,
+            prepareExecAuthorization: (source: "human-approved" | "session-full") => {
+              assertActive();
+              const agentId = parseAgentSessionKey(context.sessionKey)?.agentId;
+              const resolvePolicy = () =>
+                resolveNodeExecConfigPolicy({ cfg: getRuntimeConfig(), agentId });
+              const policy = resolvePolicy();
+              const approvals = readCurrent();
+              const policySnapshot = createExecApprovalPolicySnapshot({
+                file: approvals,
+                agentId,
+              });
+              const assertCurrent = () => {
+                const current = resolvePolicy();
+                if (
+                  current.security === "deny" ||
+                  current.security !== policy.security ||
+                  current.ask !== policy.ask ||
+                  current.autoReview !== policy.autoReview ||
+                  (source === "session-full" &&
+                    (current.security !== "full" || current.ask !== "off"))
+                ) {
+                  throw new Error(
+                    "SYSTEM_RUN_DENIED: node-local exec policy does not authorize this launch",
+                  );
+                }
+                assertCurrentUsageAuthorization({
+                  file: readCurrent(),
+                  agentId,
+                  command,
+                  matchKeys: new Set(),
+                  authorization: {
+                    source: source === "human-approved" ? "explicit-approval" : "current-policy",
+                    security: current.security,
+                    ask: current.ask,
+                    allowlistSatisfied: false,
+                    policySnapshot,
+                  },
+                });
+                assertActive();
+              };
+              assertCurrent();
+              return assertCurrent;
+            },
+          }
+        : undefined;
     return await withPluginRuntimeRegistryScope(registry, async () => {
-      if (match.command.duplex === true) {
-        if (!io) {
+      if (context) {
+        assertActive();
+      }
+      if (match.command.duplex === true || match.command.duplex === "optional") {
+        if (match.command.duplex === true && !io) {
           throw new Error(`node command requires duplex transport: ${command}`);
         }
         return invokeContext
@@ -278,10 +348,10 @@ export async function invokeRegisteredNodeHostCommand(
 
 export function isRegisteredNodeHostCommandDuplex(command: string): boolean {
   const registry = resolveNodeHostPluginRegistry();
-  return (
-    (registry?.nodeHostCommands ?? []).find((entry) => entry.command.command === command)?.command
-      .duplex === true
-  );
+  const duplex = (registry?.nodeHostCommands ?? []).find(
+    (entry) => entry.command.command === command,
+  )?.command.duplex;
+  return duplex === true || duplex === "optional";
 }
 
 function resetNodeHostPluginRegistry(): void {
@@ -290,7 +360,6 @@ function resetNodeHostPluginRegistry(): void {
 
 if (process.env.VITEST || process.env.NODE_ENV === "test") {
   (globalThis as Record<PropertyKey, unknown>)[Symbol.for("openclaw.nodeHostPluginTestApi")] = {
-    getNodeHostPluginRegistry: () => nodeHostPluginRegistry,
     resetNodeHostPluginRegistry,
   };
 }

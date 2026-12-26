@@ -1,29 +1,26 @@
-// Gateway-owned GPT-Live bridge over released WebRTC and unlisted direct transport.
-import { randomUUID } from "node:crypto";
+import { createDeferred } from "openclaw/plugin-sdk/concurrency-runtime";
 import type { PluginLogger } from "openclaw/plugin-sdk/plugin-entry";
 import type {
+  RealtimeVoiceAudioOutputPort,
   RealtimeVoiceBridge,
   RealtimeVoiceBridgeCreateRequest,
   RealtimeVoiceCloseDisposition,
   RealtimeVoiceCloseOptions,
 } from "openclaw/plugin-sdk/realtime-voice";
-import WebSocket, { type RawData } from "ws";
+import { WebSocket } from "openclaw/plugin-sdk/websocket-runtime";
 import type { OpenAIRealtimeHost } from "./realtime-host.js";
 import {
-  OpenAIQuicksilverAudioClock,
+  assertOpenAIQuicksilverPcmOutput,
+  closeOpenAIQuicksilverAudioOutput,
   OpenAIQuicksilverAudioAdapter,
   OpenAIQuicksilverPendingAudio,
-  OPENAI_QUICKSILVER_RELAY_FRAME_BYTES,
 } from "./realtime-quicksilver-audio-buffer.js";
 import { OpenAIQuicksilverDelegationController } from "./realtime-quicksilver-delegation-controller.js";
 import type {
   OpenAIQuicksilverAudioPeerCallbacks,
   OpenAIQuicksilverAudioPeerContract,
 } from "./realtime-quicksilver-peer.runtime.js";
-import {
-  buildOpenAIQuicksilverAudioAppend,
-  closeOpenAILiveSocket,
-} from "./realtime-quicksilver-protocol.js";
+import { closeOpenAILiveSocket } from "./realtime-quicksilver-protocol.js";
 import {
   projectOpenAIQuicksilverAuthErrorMessage,
   projectOpenAIQuicksilverErrorMessage,
@@ -34,16 +31,22 @@ import {
 } from "./realtime-quicksilver-session-limit.js";
 import {
   connectOpenAIQuicksilverSideband,
+  loadOpenAIQuicksilverMediaSocketFactory,
   openAIQuicksilverConnectAbortError,
   waitForOpenAIQuicksilverConnectStep,
-  type OpenAIQuicksilverSocket,
-  type OpenAIQuicksilverSocketFactory,
 } from "./realtime-quicksilver-sideband.js";
+import type {
+  OpenAIQuicksilverSocket,
+  OpenAIQuicksilverSocketFactory,
+  QuicksilverMediaSocket,
+  QuicksilverMediaSocketFactory,
+} from "./realtime-quicksilver-socket.shared.js";
 import {
   buildOpenAIQuicksilverSession,
   buildOpenAIQuicksilverSessionUpdate,
   buildOpenAIQuicksilverWebSocketUrl,
   createOpenAIQuicksilverCall,
+  createOpenAIQuicksilverRequestIds,
   type OpenAIQuicksilverAuth,
   type OpenAIQuicksilverRequestIds,
 } from "./realtime-quicksilver-wire.js";
@@ -68,12 +71,8 @@ type OpenAIQuicksilverBridgeConfig = RealtimeVoiceBridgeCreateRequest & {
   ) => Promise<OpenAIQuicksilverAudioPeerContract>;
   fetchImpl?: typeof fetch;
   webSocketFactory?: OpenAIQuicksilverSocketFactory;
+  mediaSocketFactory?: QuicksilverMediaSocketFactory;
   connectTimeoutMs?: number;
-};
-
-type ActiveSideband = {
-  socket: OpenAIQuicksilverSocket;
-  requestIds: OpenAIQuicksilverRequestIds;
 };
 
 type OpenAIQuicksilverGatewayTransport = "direct" | "webrtc";
@@ -87,7 +86,6 @@ function describeSidebandClose(code: number, reason: string): string {
   return `OpenAI GPT-Live sideband closed (code ${code}${reason ? `: ${reason}` : ""})`;
 }
 
-/** Realtime voice bridge used only when a Gateway relay injects the agent runner. */
 export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
   readonly supportsToolResultContinuation = false;
   readonly supportsToolResultSuppression = false;
@@ -100,27 +98,16 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
   private delegations: OpenAIQuicksilverDelegationController | undefined;
   private connected = false;
   private closed = false;
-  private closeNotified = false;
   private closingPromise: Promise<void> | undefined;
-  private closeReason: "completed" | "error" = "completed";
+  private closeReason: "completed" | "error" | "expired" = "completed";
   private providerSessionClosed = false;
   private peer: OpenAIQuicksilverAudioPeerContract | undefined;
+  private audioOutput: RealtimeVoiceAudioOutputPort | undefined;
   private pendingAudio = new OpenAIQuicksilverPendingAudio();
-  private readonly audioClock = new OpenAIQuicksilverAudioClock(() => {
-    if (!this.ready || this.closed || this.sideband?.socket.readyState !== WEBSOCKET_OPEN) {
-      this.audioClock.stop();
-      return;
-    }
-    const frame = Buffer.alloc(OPENAI_QUICKSILVER_RELAY_FRAME_BYTES);
-    this.pendingAudio.readInto(frame);
-    try {
-      this.sendDirectAudio(frame);
-    } catch (error) {
-      this.fail(error instanceof Error ? error : new Error("GPT-Live input audio send failed"));
-    }
-  });
+  private readonly pendingRawAudio: OpenAIQuicksilverPendingAudio;
+  private directSocket: QuicksilverMediaSocket | undefined;
   private ready = false;
-  private sideband: ActiveSideband | undefined;
+  private sideband: OpenAIQuicksilverSocket | undefined;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private transport: OpenAIQuicksilverGatewayTransport | undefined;
   private readonly audio: OpenAIQuicksilverAudioAdapter;
@@ -130,13 +117,29 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
     private readonly runtime: OpenAIRealtimeHost,
   ) {
     this.audio = new OpenAIQuicksilverAudioAdapter(config);
+    this.pendingRawAudio = new OpenAIQuicksilverPendingAudio(
+      config.audioFormat?.encoding === "g711_ulaw" ? 40_000 : 240_000,
+      1,
+    );
+  }
+
+  setAudioOutputPort(output: RealtimeVoiceAudioOutputPort): void {
+    assertOpenAIQuicksilverPcmOutput(this.config.audioFormat);
+    if (this.connectPromise || this.closed) {
+      throw new Error("GPT-Live audio output must be configured before connecting");
+    }
+    this.audioOutput = closeOpenAIQuicksilverAudioOutput(this.audioOutput);
+    this.audioOutput = output;
   }
 
   connect(): Promise<void> {
     if (this.closed) {
       return Promise.reject(new Error("GPT-Live gateway relay bridge is closed"));
     }
-    this.connectPromise ??= this.connectInternal();
+    this.connectPromise ??= this.connectInternal().catch((error: unknown) => {
+      this.audioOutput = closeOpenAIQuicksilverAudioOutput(this.audioOutput);
+      throw error;
+    });
     return this.connectPromise;
   }
 
@@ -144,12 +147,17 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
     if (this.closed) {
       return;
     }
-    const pcm = this.audio.decodeInput(audio);
-    if (this.peer) {
-      this.peer.sendAudio(pcm);
-    } else if (!this.closed && !this.abortController.signal.aborted) {
-      // Relay capture starts before transport readiness and may recycle its input buffers.
-      this.pendingAudio.append(pcm);
+    if (this.directSocket) {
+      this.directSocket.sendAudio(audio);
+    } else if (this.transport === "webrtc") {
+      const pcm = this.audio.decodeInput(audio);
+      if (this.peer) {
+        this.peer.sendAudio(pcm);
+      } else {
+        this.pendingAudio.append(pcm);
+      }
+    } else if (!this.abortController.signal.aborted) {
+      this.pendingRawAudio.append(audio);
     }
   }
 
@@ -170,7 +178,11 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
   acknowledgeMark(): void {}
 
   close(options?: RealtimeVoiceCloseOptions): void | Promise<void> {
-    return this.teardown("completed", undefined, options?.disposition ?? "abort");
+    return this.teardown("completed", undefined, options?.disposition ?? "detach");
+  }
+
+  get expired(): boolean {
+    return this.closeReason === "expired";
   }
 
   isConnected(): boolean {
@@ -206,14 +218,10 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
       if (!this.closingPromise) {
         this.releaseResources("abort");
       }
-      throw this.redactAdmissionError(error);
+      throw this.redactError(error, projectOpenAIQuicksilverAuthErrorMessage(error));
     }
     try {
-      const requestIds = {
-        realtimeSessionId: randomUUID(),
-        sessionId: randomUUID(),
-        threadId: randomUUID(),
-      };
+      const requestIds = createOpenAIQuicksilverRequestIds();
       if (auth.type === "api-key" && !isOpenAIGptLiveSubscriptionModel(this.config.model)) {
         await this.connectDirect(auth, requestIds, connectSignal);
       } else {
@@ -223,6 +231,12 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
         throw openAIQuicksilverConnectAbortError(connectSignal);
       }
       this.connected = true;
+      if (this.ready) {
+        this.config.onReady?.();
+      }
+      if (this.closed || connectSignal.aborted) {
+        throw openAIQuicksilverConnectAbortError(connectSignal);
+      }
       if (!this.timer) {
         this.scheduleExpiry(QUICKSILVER_SESSION_TTL_MS);
       }
@@ -240,30 +254,30 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
     connectSignal: AbortSignal,
   ): Promise<void> {
     this.transport = "direct";
-    let resolveReady!: () => void;
-    const readyPromise = new Promise<void>((resolve) => {
-      resolveReady = resolve;
-    });
+    const ready = createDeferred();
     this.delegations = this.createDelegationController({
-      onAudio: (audio) => this.audio.sendOutput(audio),
-      onSessionStarted: resolveReady,
+      onSessionStarted: ready.resolve,
     });
-    const connected = await this.connectSocket(
+    await this.connectSocket(
       auth,
       requestIds,
       buildOpenAIQuicksilverWebSocketUrl(this.config.model),
       connectSignal,
     );
-    this.adoptConnectedSocket(connected);
-    this.sendSocketEvent(
-      buildOpenAIQuicksilverSessionUpdate({
-        model: this.config.model,
-        hostControlsInput: true,
-        instructions: this.config.instructions,
-        voice: this.config.voice,
-      }),
-    );
-    await waitForOpenAIQuicksilverConnectStep(readyPromise, connectSignal);
+    if (!this.closed && this.audioOutput) {
+      this.directSocket?.setAudioOutputPort(this.audioOutput);
+    }
+    const event = buildOpenAIQuicksilverSessionUpdate({
+      model: this.config.model,
+      hostControlsInput: true,
+      instructions: this.config.instructions,
+      voice: this.config.voice,
+    });
+    const socket = this.sideband;
+    if (socket?.readyState === WEBSOCKET_OPEN) {
+      socket.send(JSON.stringify(event));
+    }
+    await waitForOpenAIQuicksilverConnectStep(ready.promise, connectSignal);
   }
 
   private async connectWebRtc(
@@ -272,13 +286,18 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
     connectSignal: AbortSignal,
   ): Promise<void> {
     this.transport = "webrtc";
+    this.pendingAudio.append(this.audio.decodeInput(this.pendingRawAudio.take()));
     this.delegations = this.createDelegationController();
     const createPeer =
       this.config.createPeer ??
       (async (callbacks: OpenAIQuicksilverAudioPeerCallbacks, signal: AbortSignal) => {
         const { OpenAIQuicksilverAudioPeer } =
           await import("./realtime-quicksilver-peer.runtime.js");
-        return await OpenAIQuicksilverAudioPeer.create({ callbacks, signal });
+        return await OpenAIQuicksilverAudioPeer.create({
+          callbacks,
+          signal,
+          output: this.audioOutput,
+        });
       });
     const peerPromise = createPeer(
       {
@@ -289,8 +308,6 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
       },
       connectSignal,
     );
-    // A factory can finish after the deadline. Close that late peer because the
-    // timed-out connect path can no longer adopt or release it synchronously.
     void peerPromise.then(
       (peer) => {
         if (connectSignal.aborted || this.closed) {
@@ -302,8 +319,6 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
     this.peer = await waitForOpenAIQuicksilverConnectStep(peerPromise, connectSignal);
     if (this.pendingAudio.length > 0) {
       const pendingAudio = this.pendingAudio;
-      // Detach synchronously before adoption so bridge teardown can only clear
-      // the new owner and no capture can interleave with the transfer.
       this.pendingAudio = new OpenAIQuicksilverPendingAudio();
       this.peer.adoptPendingAudio(pendingAudio);
     }
@@ -333,9 +348,9 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
     if (call.kind !== "gpt-live") {
       throw new Error("GPT-Live gateway relay unexpectedly used the GA realtime call shape");
     }
+    await this.connectSocket(auth, requestIds, call.sidebandUrl, connectSignal);
+    connectSignal.throwIfAborted();
     await waitForOpenAIQuicksilverConnectStep(this.peer.applyAnswer(call.answerSdp), connectSignal);
-    const connected = await this.connectSocket(auth, requestIds, call.sidebandUrl, connectSignal);
-    this.adoptConnectedSocket(connected);
   }
 
   private async connectSocket(
@@ -343,11 +358,43 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
     requestIds: OpenAIQuicksilverRequestIds,
     url: string,
     connectSignal: AbortSignal,
-  ): Promise<Awaited<ReturnType<typeof connectOpenAIQuicksilverSideband>>> {
-    const createSocket =
-      this.config.webSocketFactory ??
-      ((socketUrl: string, options: Parameters<OpenAIQuicksilverSocketFactory>[1]) =>
-        new WebSocket(socketUrl, options));
+  ): Promise<void> {
+    const mediaSocketFactory =
+      this.transport === "direct"
+        ? (this.config.mediaSocketFactory ??
+          (await loadOpenAIQuicksilverMediaSocketFactory(connectSignal)))
+        : undefined;
+    let directSocket: QuicksilverMediaSocket | undefined;
+    const createSocket: OpenAIQuicksilverSocketFactory = mediaSocketFactory
+      ? (socketUrl, options) => {
+          const socket = mediaSocketFactory(
+            socketUrl,
+            options,
+            {
+              model: this.config.model,
+              paced: true,
+              audioFormat: this.config.audioFormat,
+            },
+            {
+              onAudio: (audio) => {
+                if (this.closed) {
+                  return;
+                }
+                this.config.onAudio(audio);
+                this.config.onEvent?.({
+                  direction: "server",
+                  type: isOpenAIGptLiveApiModel(this.config.model)
+                    ? "session.output_audio.delta"
+                    : "output_audio.delta",
+                });
+              },
+            },
+          );
+          directSocket = socket;
+          return socket;
+        }
+      : (this.config.webSocketFactory ??
+        ((socketUrl, options) => new WebSocket(socketUrl, options)));
     const connected = await connectOpenAIQuicksilverSideband(
       {
         auth,
@@ -362,102 +409,9 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
       connected.socket.close(1000, "session stopped");
       throw connectSignal.reason;
     }
-    this.sideband = { socket: connected.socket, requestIds };
-    this.attachSidebandHandlers(connected.socket);
-    return connected;
-  }
-
-  private adoptConnectedSocket(
-    connected: Awaited<ReturnType<typeof connectOpenAIQuicksilverSideband>>,
-  ): void {
-    const terminalEvent = connected.detachBuffer();
-    for (const frame of connected.bufferedFrames) {
-      this.handleSidebandFrame(frame.data, frame.isBinary);
-    }
-    if (terminalEvent?.kind === "error") {
-      throw terminalEvent.error;
-    }
-    if (terminalEvent?.kind === "close") {
-      const reason = normalizeSidebandCloseReason(terminalEvent.reason);
-      throw new Error(describeSidebandClose(terminalEvent.code, reason));
-    }
-  }
-
-  private createDelegationController(params?: {
-    onAudio?: (audio: Buffer) => void;
-    onSessionStarted?: () => void;
-  }): OpenAIQuicksilverDelegationController {
-    const runAgentConsult = this.config.runAgentConsult;
-    if (!runAgentConsult) {
-      throw new Error("OpenAI GPT-Live gateway relay requires the Gateway agent-consult runtime");
-    }
-    return new OpenAIQuicksilverDelegationController(
-      {
-        getSocket: () => this.sideband?.socket,
-        logger: this.config.logger,
-        model: this.config.model,
-        onError: this.config.onError,
-        onFatalError: (error) => this.fail(error),
-        onSessionClosed: (reason) => {
-          this.providerSessionClosed = true;
-          if (reason === "content" || reason === "connection_lost") {
-            this.closeReason = "error";
-          }
-          void this.teardown(
-            reason === "content" || reason === "connection_lost" ? "error" : "completed",
-          );
-        },
-        ...(params?.onAudio ? { onAudio: params.onAudio } : {}),
-        onSessionStarted: (expiresAt) => {
-          if (expiresAt !== undefined) {
-            this.scheduleExpiry(
-              Math.min(QUICKSILVER_SESSION_TTL_MS, Math.max(0, expiresAt * 1000 - Date.now())),
-            );
-          }
-          if (!this.ready) {
-            this.connected = true;
-            this.ready = true;
-            if (this.transport === "direct") {
-              this.audioClock.start();
-            }
-            if (this.closed) {
-              return;
-            }
-            this.config.onReady?.();
-          }
-          params?.onSessionStarted?.();
-        },
-        onTranscript: (role, text, done) => this.config.onTranscript?.(role, text, done),
-        handleDelegationInput: this.config.handleDelegationInput,
-        onWireEventType: (eventType) => {
-          this.config.onEvent?.({ direction: "server", type: eventType });
-          if (eventType === "output_audio_buffer.cleared") {
-            this.audio.reset();
-            this.config.onClearAudio("barge-in");
-          }
-        },
-        runAgentConsult,
-        signal: this.abortController.signal,
-      },
-      this.runtime.formatErrorMessage,
-    );
-  }
-
-  private sendDirectAudio(audio: Buffer): void {
-    this.sendSocketEvent(
-      buildOpenAIQuicksilverAudioAppend(this.config.model, audio.toString("base64")),
-    );
-  }
-
-  private sendSocketEvent(event: object): void {
-    const socket = this.sideband?.socket;
-    if (socket?.readyState === WEBSOCKET_OPEN) {
-      socket.send(JSON.stringify(event));
-    }
-  }
-
-  private attachSidebandHandlers(socket: OpenAIQuicksilverSocket): void {
-    socket.on("message", (data, isBinary) => this.handleSidebandFrame(data, isBinary));
+    this.sideband = connected.socket;
+    const socket = connected.socket;
+    socket.on("message", (data, isBinary) => this.delegations?.handleFrame(data, isBinary));
     socket.on("error", (error) => this.fail(error));
     socket.on("close", (code, rawReason) => {
       const closeCode = code ?? 1006;
@@ -472,23 +426,91 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
         }
       }
     });
+    const terminalEvent = connected.detachBuffer();
+    if (!terminalEvent && directSocket) {
+      this.directSocket = directSocket;
+      directSocket.sendAudio(this.pendingRawAudio.take());
+    }
+    if (terminalEvent?.kind === "error") {
+      throw terminalEvent.error;
+    }
+    if (terminalEvent?.kind === "close") {
+      const reason = normalizeSidebandCloseReason(terminalEvent.reason);
+      throw new Error(describeSidebandClose(terminalEvent.code, reason));
+    }
+    for (const frame of connected.bufferedFrames) {
+      this.delegations?.handleFrame(frame.data, frame.isBinary);
+    }
   }
 
-  private handleSidebandFrame(data: RawData, isBinary: boolean): void {
-    this.delegations?.handleFrame(data, isBinary);
+  private createDelegationController(params?: {
+    onSessionStarted?: () => void;
+  }): OpenAIQuicksilverDelegationController {
+    const runAgentConsult = this.config.runAgentConsult;
+    if (!runAgentConsult) {
+      throw new Error("OpenAI GPT-Live gateway relay requires the Gateway agent-consult runtime");
+    }
+    return new OpenAIQuicksilverDelegationController(
+      {
+        getSocket: () => this.sideband,
+        logger: this.config.logger,
+        model: this.config.model,
+        onError: this.config.onError,
+        onFatalError: (error) => this.fail(error),
+        onSessionClosed: (reason) => {
+          this.providerSessionClosed = true;
+          void this.teardown(
+            reason === "expired"
+              ? "expired"
+              : reason === "content" || reason === "connection_lost"
+                ? "error"
+                : "completed",
+          );
+        },
+        onSessionStarted: (expiresAt) => {
+          if (expiresAt !== undefined) {
+            this.scheduleExpiry(
+              Math.min(QUICKSILVER_SESSION_TTL_MS, Math.max(0, expiresAt * 1000 - Date.now())),
+            );
+          }
+          if (!this.ready) {
+            this.ready = true;
+            if (this.transport === "direct") {
+              this.directSocket?.startAudio();
+            }
+            if (this.connected && !this.closed) {
+              this.config.onReady?.();
+            }
+          }
+          params?.onSessionStarted?.();
+        },
+        onTranscript: (role, text, done) => this.config.onTranscript?.(role, text, done),
+        handleDelegationInput: this.config.handleDelegationInput,
+        onWireEventType: (eventType) => {
+          this.config.onEvent?.({ direction: "server", type: eventType });
+          if (eventType === "output_audio_buffer.cleared") {
+            this.audio.reset();
+            if (this.transport === "webrtc") {
+              this.peer?.clearOutputAudio?.();
+            }
+            if (!this.audioOutput) {
+              this.config.onClearAudio("barge-in");
+            }
+          }
+        },
+        runAgentConsult,
+        signal: this.abortController.signal,
+      },
+      this.runtime.formatErrorMessage,
+    );
   }
 
   private scheduleExpiry(ttlMs: number): void {
     if (this.timer) {
       clearTimeout(this.timer);
     }
-    this.timer = setTimeout(
-      () => {
-        void this.teardown("completed");
-      },
-      Math.max(0, ttlMs),
-    );
-    this.timer.unref?.();
+    const reason = ttlMs > 0 || this.ready ? "expired" : "completed";
+    this.timer = setTimeout(() => void this.teardown(reason), ttlMs).unref();
   }
 
   private fail(error: Error): void {
@@ -496,16 +518,11 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
     void this.teardown("error", () => this.config.onError?.(redactedError));
   }
 
-  private redactError(error: unknown): Error {
-    const projected = new Error(projectOpenAIQuicksilverErrorMessage("gateway"));
-    if (error instanceof Error && error.name === "TimeoutError") {
-      projected.name = "TimeoutError";
-    }
-    return projected;
-  }
-
-  private redactAdmissionError(error: unknown): Error {
-    const projected = new Error(projectOpenAIQuicksilverAuthErrorMessage(error));
+  private redactError(
+    error: unknown,
+    message = projectOpenAIQuicksilverErrorMessage("gateway"),
+  ): Error {
+    const projected = new Error(message);
     if (error instanceof Error && error.name === "TimeoutError") {
       projected.name = "TimeoutError";
     }
@@ -513,17 +530,18 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
   }
 
   private teardown(
-    reason: "completed" | "error",
+    reason: OpenAIQuicksilverGatewayBridge["closeReason"],
     beforeClose?: () => void,
-    disposition: RealtimeVoiceCloseDisposition = "abort",
+    disposition: RealtimeVoiceCloseDisposition = "detach",
   ): void | Promise<void> {
     if (this.closed) {
       return this.closingPromise;
     }
     this.closed = true;
-    this.audioClock.stop();
+    this.audioOutput = closeOpenAIQuicksilverAudioOutput(this.audioOutput);
+    this.directSocket?.stopAudio();
     this.closeReason = reason;
-    const socket = this.sideband?.socket;
+    const socket = this.sideband;
     if (
       socket?.readyState === WEBSOCKET_OPEN &&
       isOpenAIGptLiveApiModel(this.config.model) &&
@@ -537,14 +555,12 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
         clearTimeout(this.timer);
         this.timer = undefined;
       }
-      if (this.providerSessionClosed) {
-        this.finishClose(disposition, beforeClose);
-        return;
-      }
       this.closingPromise = closeOpenAILiveSocket(socket)
         .then((receiptReason) => {
           if (receiptReason === "content" || receiptReason === "connection_lost") {
             this.closeReason = "error";
+          } else if (receiptReason === "remote_hangup" && this.closeReason === "expired") {
+            this.closeReason = "completed";
           }
         })
         .catch((error: unknown) => {
@@ -570,21 +586,20 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
       try {
         beforeClose?.();
       } finally {
-        if (!this.closeNotified) {
-          this.closeNotified = true;
-          this.config.onClose?.(this.closeReason);
-        }
+        this.config.onClose?.(this.closeReason === "error" ? "error" : "completed");
       }
     }
   }
 
   private releaseResources(disposition: RealtimeVoiceCloseDisposition): void {
-    this.audioClock.stop();
+    this.audioOutput = closeOpenAIQuicksilverAudioOutput(this.audioOutput);
+    this.directSocket?.stopAudio();
     releaseOpenAIQuicksilverSession(this);
     this.connected = false;
     this.ready = false;
     this.transport = undefined;
     this.pendingAudio.clear();
+    this.pendingRawAudio.clear();
     this.audio.reset();
     if (disposition === "detach") {
       this.delegations?.detach();
@@ -596,8 +611,9 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
-    const socket = this.sideband?.socket;
+    const socket = this.sideband;
     this.sideband = undefined;
+    this.directSocket = undefined;
     if (
       socket?.readyState === WEBSOCKET_OPEN &&
       !this.providerSessionClosed &&
@@ -605,15 +621,11 @@ export class OpenAIQuicksilverGatewayBridge implements RealtimeVoiceBridge {
     ) {
       try {
         socket.send(JSON.stringify({ type: "session.close" }));
-      } catch {
-        // The sideband may close between readyState and send.
-      }
+      } catch {}
     }
     try {
       socket?.close(1000, "session closed");
-    } catch {
-      // Socket teardown follows ownership release and is best effort.
-    }
+    } catch {}
     this.peer?.close();
     this.peer = undefined;
   }

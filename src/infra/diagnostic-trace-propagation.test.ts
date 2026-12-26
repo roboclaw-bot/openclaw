@@ -1,11 +1,28 @@
 import { afterEach, expect, it, vi } from "vitest";
 import {
   formatPropagatedDiagnosticTraceparent,
+  hasDiagnosticTracePropagationConsumer,
   registerDiagnosticTracePropagationBridge,
   resetDiagnosticTracePropagationForTest,
 } from "./diagnostic-trace-propagation.js";
 
 afterEach(resetDiagnosticTracePropagationForTest);
+
+it.each([false, undefined])(
+  "requires positive export eligibility for sampled propagation (eligible=%s)",
+  (exportEligible) => {
+    const trace = { traceId: "1".repeat(32), spanId: "2".repeat(16), traceFlags: "01" };
+    registerDiagnosticTracePropagationBridge({
+      resolveTraceContext: () => ({ ...trace, exportEligible }),
+    });
+    expect(
+      formatPropagatedDiagnosticTraceparent(trace, { requireSampledExport: true }),
+    ).toBeUndefined();
+    expect(formatPropagatedDiagnosticTraceparent(trace)).toBe(
+      "00-11111111111111111111111111111111-2222222222222222-01",
+    );
+  },
+);
 
 it("shares exporter ordering and cleanup across module instances", async () => {
   const trace = {
@@ -13,15 +30,22 @@ it("shares exporter ordering and cleanup across module instances", async () => {
     spanId: "1234567890abcdef",
   };
   const older = { resolveTraceContext: () => ({ ...trace, traceFlags: "00" }) };
-  const current = { resolveTraceContext: () => undefined };
+  const current = {
+    prepareEvent: () => undefined,
+    resolveTraceContext: () => undefined,
+  };
+  expect(hasDiagnosticTracePropagationConsumer()).toBe(false);
   const stopOlder = registerDiagnosticTracePropagationBridge(older);
+  expect(hasDiagnosticTracePropagationConsumer()).toBe(false);
   vi.resetModules();
   const duplicate = await import("./diagnostic-trace-propagation.js");
   const stopCurrent = duplicate.registerDiagnosticTracePropagationBridge(current);
   const stopDuplicate = registerDiagnosticTracePropagationBridge(older);
 
   expect(formatPropagatedDiagnosticTraceparent(trace)).toBeUndefined();
+  expect(hasDiagnosticTracePropagationConsumer()).toBe(true);
   stopCurrent();
+  expect(duplicate.hasDiagnosticTracePropagationConsumer()).toBe(false);
   expect(duplicate.formatPropagatedDiagnosticTraceparent(trace)).toBe(
     `00-${trace.traceId}-${trace.spanId}-00`,
   );
@@ -29,6 +53,7 @@ it("shares exporter ordering and cleanup across module instances", async () => {
   const stopLatest = duplicate.registerDiagnosticTracePropagationBridge(current);
   stopOlder();
   stopDuplicate();
+  expect(hasDiagnosticTracePropagationConsumer()).toBe(true);
   expect(formatPropagatedDiagnosticTraceparent(trace)).toBeUndefined();
   stopLatest();
   expect(formatPropagatedDiagnosticTraceparent(trace)).toBe(
@@ -37,6 +62,7 @@ it("shares exporter ordering and cleanup across module instances", async () => {
 
   registerDiagnosticTracePropagationBridge(current);
   duplicate.resetDiagnosticTracePropagationForTest();
+  expect(hasDiagnosticTracePropagationConsumer()).toBe(false);
   expect(formatPropagatedDiagnosticTraceparent(trace)).toBe(
     `00-${trace.traceId}-${trace.spanId}-01`,
   );

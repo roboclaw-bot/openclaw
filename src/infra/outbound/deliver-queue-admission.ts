@@ -1,17 +1,18 @@
-// Owns durable outbound admission, immutable payload custody, and media staging.
 import { createRenderedMessageBatchPlan } from "../../channels/message/rendered-batch.js";
 import { resolveOutboundMediaMaxBytes } from "../../media/configured-max-bytes.js";
-import { createInitialDeliveryProducerClaim } from "../delivery-queue-sqlite-claim.js";
+import { createInitialDeliveryProducerClaim } from "../delivery-queue-sqlite-claim.kernel.js";
+import { isDeliveryRecoveryOwnedRetry } from "../delivery-recovery.shared.js";
+import { throwSqliteLifecycleErrors } from "../sqlite-lifecycle-errors.js";
 import type { InternalDeliverOutboundPayloadsParams } from "./deliver-contracts.js";
+import { stripInternalRuntimeScaffoldingFromPayload } from "./deliver-payload-normalize.js";
 import {
   collectPayloadMediaSources,
   resolveOutboundMediaAccessForSend,
-  stripInternalRuntimeScaffoldingFromPayload,
 } from "./deliver-payload.js";
 import { resolveConversationDeliveryScope } from "./delivery-completion.js";
 import { releaseSpoolArtifacts, stageQueuePayloadMedia } from "./delivery-queue-media-spool.js";
 import { cancelDeliveryQueueMediaRetention } from "./delivery-queue-media-staging.js";
-import type { StableDeliveryPreparation } from "./delivery-queue-preparation.js";
+import { projectQueuedDeliveryOptions } from "./delivery-queue-projection.js";
 import {
   loadPendingDelivery,
   type QueuedDelivery,
@@ -19,9 +20,11 @@ import {
   enqueueDeliveryOnce,
   enqueuePreparedDeliveryOnce,
 } from "./delivery-queue-storage.js";
+import type { StableDeliveryPreparation } from "./delivery-queue-storage.types.js";
 import {
   acceptedPreparedOutboundEntries,
   mapPreparedOutboundAcceptedPayloads,
+  preparedOutboundPayloads,
   type PreparedOutboundBatch,
 } from "./prepared-batch.js";
 import { normalizeOutboundReplyFacts } from "./reply-policy.js";
@@ -30,8 +33,6 @@ export function restoreQueuedDeliveryCustody(
   params: InternalDeliverOutboundPayloadsParams,
   entry: QueuedDelivery,
 ): InternalDeliverOutboundPayloadsParams {
-  // A regenerated caller owns current runtime authority, never the durable
-  // effect. Recipient, staged payload, and completion stay with the first row.
   const {
     id: _id,
     enqueuedAt: _enqueuedAt,
@@ -64,13 +65,16 @@ export function restoreQueuedDeliveryCustody(
       target,
     );
   }
-  const payloads = acceptedPreparedOutboundEntries(custody.preparedBatch).map(
-    (prepared) => prepared.payload,
-  );
-  return { ...params, ...custody, payloads };
+  const payloads = preparedOutboundPayloads(custody.preparedBatch);
+  return {
+    ...params,
+    ...custody,
+    payloads,
+    sessionGeneration: entry.sessionGeneration,
+    cronRunReceipt: entry.cronRunReceipt,
+  };
 }
 
-/** Stages producer-owned media and atomically admits one durable outbound intent. */
 export async function stageAndEnqueueOutboundDelivery(
   params: InternalDeliverOutboundPayloadsParams,
   preparedBatch: PreparedOutboundBatch,
@@ -95,25 +99,22 @@ export async function stageAndEnqueueOutboundDelivery(
       params.deliveryQueueStateContext,
     );
     if (existing) {
-      // Durable custody owns its already-staged media. A regenerated TTS or
-      // producer file may have vanished, so claim the row before staging it.
       return { id: existing.id, created: false };
     }
   }
-  // A durable row must not outlive its media. Producer-owned local sources
-  // (TTS temps above all) are deleted when this process exits, so the queue
-  // takes its own copy first and the row references that; the live send below
-  // keeps the original path and stays copy-free.
   const staged = await stageQueuePayloadMedia(
     {
       stateDir,
       payloads: acceptedPayloads,
-      // Resolved exactly as the live send resolves it: staging must neither
-      // reject media the send would deliver (agent workspace sources are only
-      // reachable through the agent-scoped roots) nor read more than the send may.
+      forceDocument: params.forceDocument,
+      ...(params.deliveryCompletion?.kind === "pending-final" &&
+      params.deliveryCompletion.commandOwnerReference !== undefined
+        ? { artifactFormat: "command-owner-v1" as const }
+        : params.sessionGeneration
+          ? { artifactFormat: "session-generation-v1" as const }
+          : {}),
       mediaAccess: resolveOutboundMediaAccessForSend(
         params,
-        channel,
         collectPayloadMediaSources(acceptedPayloads),
       ),
       maxBytes: resolveOutboundMediaMaxBytes({
@@ -125,9 +126,6 @@ export async function stageAndEnqueueOutboundDelivery(
     params.deliveryQueueStateContext,
   );
   if (staged.status !== "staged") {
-    // Sensitive media must reach neither the spool nor the row, so there is no
-    // replayable copy to promise. Required sends fail closed instead of
-    // persisting an unreplayable row; best-effort degrades to a live-only send.
     if (queuePolicy === "required") {
       throw new Error(
         `Required durable message send is unsupported for ${channel}: ${staged.reason} cannot be persisted`,
@@ -141,37 +139,30 @@ export async function stageAndEnqueueOutboundDelivery(
       : undefined;
     const queuedPreparedBatch = mapPreparedOutboundAcceptedPayloads(preparedBatch, staged.payloads);
     const delivery = {
+      ...projectQueuedDeliveryOptions(params),
       channel,
       to,
-      accountId: params.accountId,
       queuePolicy,
       requireUnknownSendReconciliation: params.requireUnknownSendReconciliation,
+      retryAmbiguousFinalText: params.retryAmbiguousFinalText,
       ...(params.reusePendingDeliveryIntent ? { requiresProducerClaim: true } : {}),
       ...(initialProducerClaim ? { initialProducerClaim } : {}),
       preparedBatch: queuedPreparedBatch,
       renderedBatchPlan,
-      threadId: params.threadId,
       reply: normalizeOutboundReplyFacts(params),
-      formatting: params.formatting,
-      identity: params.identity,
-      bestEffort: params.bestEffort,
-      gifPlayback: params.gifPlayback,
-      forceDocument: params.forceDocument,
-      silent: params.silent,
-      mirror: params.mirror,
-      session: params.session,
-      gatewayClientScopes: params.gatewayClientScopes,
-      preparedMessageId: params.preparedMessageId,
+      sessionGeneration: params.sessionGeneration,
       completionRetention: params.completionRetention,
+      cronRunReceipt: params.cronRunReceipt,
       maxRetries: params.maxRetries,
       deliveryCompletion: params.deliveryCompletion,
     };
     if (params.deliveryIntentId) {
-      const queued = options?.getStablePreparation
+      const preparation = await options?.getStablePreparation?.();
+      const queued = preparation
         ? await enqueuePreparedDeliveryOnce(
             delivery,
             params.deliveryIntentId,
-            await options.getStablePreparation(),
+            preparation,
             stateDir,
             staged.mediaStageId,
             params.deliveryQueueStateContext,
@@ -184,7 +175,7 @@ export async function stageAndEnqueueOutboundDelivery(
             params.deliveryQueueStateContext,
           );
       if (!queued.created) {
-        cancelDeliveryQueueMediaRetention(
+        await cancelDeliveryQueueMediaRetention(
           staged.mediaStageId,
           stateDir,
           params.deliveryQueueStateContext,
@@ -210,12 +201,25 @@ export async function stageAndEnqueueOutboundDelivery(
       ...(initialProducerClaim ? { producerClaimId: initialProducerClaim.producerClaimId } : {}),
     };
   } catch (err) {
-    cancelDeliveryQueueMediaRetention(
-      staged.mediaStageId,
-      stateDir,
-      params.deliveryQueueStateContext,
-    );
-    await releaseSpoolArtifacts(staged.artifacts, stateDir);
+    if (isDeliveryRecoveryOwnedRetry(err)) {
+      throw err;
+    }
+    const errors: unknown[] = [err];
+    try {
+      await cancelDeliveryQueueMediaRetention(
+        staged.mediaStageId,
+        stateDir,
+        params.deliveryQueueStateContext,
+      );
+    } catch (cleanupError) {
+      errors.push(cleanupError);
+    }
+    try {
+      await releaseSpoolArtifacts(staged.artifacts, stateDir);
+    } catch (cleanupError) {
+      errors.push(cleanupError);
+    }
+    throwSqliteLifecycleErrors(errors, "Delivery queue admission and media cleanup failed");
     throw err;
   }
 }

@@ -1,14 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { normalizeProviderAuthChoices } from "./manifest-setup-normalizers.js";
+import { createPluginMetadataSnapshotFixture } from "./plugin-metadata.test-support.js";
 import type { ProviderAuthChoiceMetadata } from "./provider-auth-choices.js";
 import {
-  listProviderLoginOptions,
+  resolveModelProviderCapabilities,
   resolveProviderChannelLoginChoice,
+  sortProviderLoginChoices,
+  sortProvidersForLogin,
 } from "./provider-login-options.js";
 
 const declarations = vi.hoisted(() => ({ read: vi.fn() }));
-vi.mock("./provider-auth-choices.js", () => ({
+vi.mock("./provider-auth-choices.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./provider-auth-choices.js")>()),
   resolveManifestDeclaredProviderAuthChoices: declarations.read,
+  resolveManifestProviderAuthChoices: declarations.read,
 }));
 
 function choice(overrides: Partial<ProviderAuthChoiceMetadata> = {}): ProviderAuthChoiceMetadata {
@@ -30,25 +35,96 @@ function choice(overrides: Partial<ProviderAuthChoiceMetadata> = {}): ProviderAu
 describe("provider login choices", () => {
   beforeEach(() => declarations.read.mockReturnValue([]));
 
-  it("keeps undeclared credential-only support on setup and filters hidden or media choices", () => {
+  it("offers guided auth without stored credentials and filters hidden, discovery, or media choices", () => {
     const choices = [
       choice(),
-      choice({ choiceId: "setup", credentialOnly: undefined }),
+      choice({
+        pluginId: "meta",
+        providerId: "meta",
+        groupId: "meta",
+        groupLabel: "Meta",
+        choiceId: "muse-code",
+        credentialOnly: undefined,
+      }),
+      choice({ choiceId: "discovery", appGuidedDiscovery: true }),
+      choice({
+        choiceId: "secret-setup",
+        credentialOnly: undefined,
+        appGuidedAuth: undefined,
+        appGuidedSecret: true,
+      }),
       choice({ choiceId: "hidden", assistantVisibility: "manual-only" }),
       choice({ choiceId: "undetected", assistantVisibility: "detected-only" }),
       choice({ choiceId: "media", onboardingScopes: ["image-generation"] }),
     ];
-    expect(listProviderLoginOptions(choices).map((option) => option.id)).toEqual([
-      "demo/demo-device",
+    declarations.read.mockReturnValue(choices);
+    const options = resolveModelProviderCapabilities({
+      metadataSnapshot: createPluginMetadataSnapshotFixture({
+        plugins: [
+          { id: "demo", providers: ["demo"] },
+          { id: "meta", providers: ["meta"] },
+        ],
+      }),
+    }).capabilities.flatMap((capability) => capability.loginOptions ?? []);
+    expect(options).toMatchObject([
+      { id: "demo/demo-device", pluginId: "demo", label: "Demo Device", groupLabel: "Demo" },
+      { id: "meta/muse-code", brandId: "meta", kind: "device-code", requiresSetup: true },
     ]);
+    expect(options[0]).not.toHaveProperty("requiresSetup");
   });
 
-  it("keeps a single provider behind an explicit menu selection", () => {
-    declarations.read.mockReturnValue([choice()]);
-    expect(resolveProviderChannelLoginChoice(undefined)).toEqual({
-      status: "providers",
-      providers: [{ pluginId: "demo", providerId: "demo", label: "Demo" }],
-    });
+  it("orders login methods without mutating declarations", () => {
+    const choices = Object.freeze([
+      choice({
+        choiceId: "codex-device",
+        choiceLabel: "Codex device code",
+        onboardingFeatured: true,
+        assistantPriority: -40,
+      }),
+      choice({ choiceId: "chatgpt", choiceLabel: "Sign in with ChatGPT", assistantPriority: -50 }),
+    ]);
+    expect(sortProviderLoginChoices(choices).map((option) => option.choiceId)).toEqual([
+      "chatgpt",
+      "codex-device",
+    ]);
+    expect(choices.map((entry) => entry.choiceId)).toEqual(["codex-device", "chatgpt"]);
+  });
+
+  it("ranks offline providers by their declared group and preserves the runtime selection", () => {
+    const copilot = { id: "github-copilot", label: "GitHub Copilot" };
+    const alpha = { id: "alpha", label: "Alpha" };
+    const openai = { id: "openai", label: "OpenAI" };
+    declarations.read.mockReturnValue([
+      choice({ providerId: copilot.id, groupId: "copilot", groupLabel: "Copilot" }),
+    ]);
+    const ordered = sortProvidersForLogin([alpha, copilot, openai], {});
+    expect(ordered).toEqual([openai, copilot, alpha]);
+    expect(ordered[1]).toBe(copilot);
+  });
+
+  it("keeps methods without group labels together and uses their declared priority", () => {
+    const method = (
+      providerId: string,
+      choiceLabel: string,
+      assistantPriority: number,
+      groupId?: string,
+    ) =>
+      choice({
+        pluginId: providerId,
+        providerId,
+        groupId,
+        groupLabel: undefined,
+        methodId: choiceLabel,
+        choiceId: choiceLabel,
+        choiceLabel,
+        assistantPriority,
+      });
+    const options = sortProviderLoginChoices([
+      method("cafe", "Apple", 5),
+      method("beta", "Middle", 0, "café"),
+      method("cafe", "Zulu", -5),
+    ]);
+    expect(options.map((option) => option.choiceId)).toEqual(["Zulu", "Apple", "Middle"]);
   });
 
   it("lists provider families once even when login requires setup", () => {
@@ -95,7 +171,7 @@ describe("provider login choices", () => {
     expect(resolveProviderChannelLoginChoice("demo")).toMatchObject({
       status: "ambiguous",
       choices: [
-        { choiceId: "demo", mode: "setup" },
+        { choiceId: "demo", mode: "setup", appGuidedDiscovery: true },
         { choiceId: "demo-cloud", mode: "secret" },
       ],
     });
@@ -111,13 +187,9 @@ describe("provider login choices", () => {
       status: "resolved",
       choice: { pluginId: "demo", methodId: "device-code", command: "demo/demo-device" },
     });
-    expect(resolveProviderChannelLoginChoice("gone/demo-device")).toMatchObject({
-      status: "unsupported",
-    });
-    expect(resolveProviderChannelLoginChoice("DEMO/demo-device")).toMatchObject({
-      status: "unsupported",
-    });
-    expect(resolveProviderChannelLoginChoice("demo-device")).toMatchObject({ status: "ambiguous" });
+    expect(resolveProviderChannelLoginChoice("gone/demo-device").status).toBe("unsupported");
+    expect(resolveProviderChannelLoginChoice("DEMO/demo-device").status).toBe("unsupported");
+    expect(resolveProviderChannelLoginChoice("demo-device").status).toBe("ambiguous");
   });
 
   it("offers aliases only for a declared fixed-input method and keeps unsupported chat on handoff", () => {
@@ -130,6 +202,19 @@ describe("provider login choices", () => {
     expect(resolveProviderChannelLoginChoice("demo/demo-device")).toMatchObject({
       status: "resolved",
       choice: { mode: "setup" },
+    });
+    const setup = choice({ credentialOnly: undefined, appGuidedAuth: undefined });
+    declarations.read.mockReturnValue([
+      { ...setup, choiceId: "vllm", methodId: "custom" },
+      { ...setup, choiceId: "acme-api-key", methodId: "api-key", appGuidedSecret: true },
+    ]);
+    declarations.read.mockClear();
+    for (const input of ["demo/vllm", "demo/acme-api-key", "missing"]) {
+      resolveProviderChannelLoginChoice(input);
+    }
+    expect(declarations.read).toHaveBeenCalledTimes(3);
+    expect(resolveProviderChannelLoginChoice("demo/vllm", undefined, "handoff")).toMatchObject({
+      choice: { mode: "setup", appSetupWizardOnly: true },
     });
   });
 

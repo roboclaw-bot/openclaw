@@ -6,6 +6,49 @@ import XCTest
 
 @MainActor
 final class TalkRealtimeConsultCancellationTests: XCTestCase {
+    func testConsultKeepsTerminalEventEmittedBeforeAcknowledgementDuringUnrelatedTraffic() async throws {
+        let completed = XCTestExpectation(description: "consult returned to listening")
+        let fixture = try await NativeGatewayWebSocketFixture.start(issuedDeviceTokens: [])
+        defer { fixture.stop() }
+        fixture.acceptedOperatorScopes = ["operator.read", "operator.write"]
+        fixture.eventsBeforeResponse = { method in
+            guard method == "talk.client.toolCall" else { return [] }
+            // The run id and canonical target are unknown to the client until this request returns.
+            let terminals: [[String: Any]] = [
+                ("foreign-run", "voice", "error"),
+                ("owned-run", "foreign-agent", "error"),
+                ("owned-run", "voice", "final"),
+            ].map { runID, agentID, state in
+                ["type": "event", "event": "chat", "payload": [
+                    "runId": runID, "agentId": agentID, "sessionKey": "main", "state": state,
+                ]]
+            }
+            let delta: [String: Any] = [
+                "type": "event", "event": "chat", "payload": ["runId": "foreign-run", "state": "delta"],
+            ]
+            let noise: [String: Any] = ["type": "event", "event": "noise"]
+            return terminals + (0...200).map { $0.isMultiple(of: 2) ? delta : noise }
+        }
+        fixture.requestHandler = { _, method, _ in
+            switch method {
+            case "talk.client.toolCall":
+                ["runId": "owned-run", "agentId": "voice", "agentSessionKey": "main"]
+            case "agent.wait":
+                // The terminal stream is the only way for this consult to succeed.
+                ["status": "timeout"]
+            case "chat.abort": [:]
+            default: nil
+            }
+        }
+        let delegate = ConsultCancellationDelegate()
+        delegate.onListening = { completed.fulfill() }
+        try await Self.withSubmittedConsult(url: fixture.url(), delegate: delegate) { _ in
+            let finished = await XCTWaiter.fulfillment(of: [completed], timeout: 5)
+            XCTAssertEqual(finished, .completed)
+            XCTAssertFalse(delegate.statuses.contains("OpenClaw unavailable"))
+        }
+    }
+
     func testHistoryFallbackWaitsForTheAcknowledgedRunInsteadOfANewerForeignReply() async throws {
         let completed = XCTestExpectation(description: "consult returned to listening")
         let requests = ConsultRequestCapture()
@@ -56,61 +99,9 @@ final class TalkRealtimeConsultCancellationTests: XCTestCase {
         }
     }
 
-    func testStopBeforeAcknowledgementAbortsTheReturnedGlobalTarget() async throws {
-        let held = XCTestExpectation(description: "consult request reached Gateway")
-        let aborted = XCTestExpectation(description: "late acknowledged consult was aborted")
-        let requests = ConsultRequestCapture()
-        let socket = GatewayTestWebSocketTask(sendHook: { socket, message, _ in
-            let data: Data
-            switch message {
-            case let .data(value): data = value
-            case let .string(value): data = Data(value.utf8)
-            @unknown default: return
-            }
-            let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
-            await requests.append(data)
-            if frame["method"] as? String == "talk.client.toolCall" {
-                held.fulfill()
-            } else if frame["method"] as? String == "chat.abort" {
-                aborted.fulfill()
-                let id = try XCTUnwrap(frame["id"] as? String)
-                socket.emitReceiveSuccess(.data(GatewayWebSocketTestSupport.okResponseData(id: id)))
-            }
-        })
-        let delegate = ConsultCancellationDelegate()
-        try await Self.withSubmittedConsult(socket: socket, delegate: delegate) { talk in
-            let sent = await XCTWaiter.fulfillment(of: [held], timeout: 5)
-            XCTAssertEqual(sent, .completed)
-            let capturedID = await requests.requestID(method: "talk.client.toolCall")
-            let requestID = try XCTUnwrap(capturedID)
-
-            // Stopping before the response must not abandon the side-effecting request's run.
-            talk.stop()
-            let ack = try JSONSerialization.data(withJSONObject: [
-                "type": "res", "id": requestID, "ok": true,
-                "payload": [
-                    "runId": "run-1",
-                    "idempotencyKey": "run-1",
-                    "agentId": "voice",
-                    "agentSessionKey": "global",
-                ],
-            ])
-            socket.emitReceiveSuccess(.data(ack))
-            let cancelled = await XCTWaiter.fulfillment(of: [aborted], timeout: 5)
-            XCTAssertEqual(cancelled, .completed)
-            let capturedAbort = await requests.request(method: "chat.abort")
-            let abortData = try XCTUnwrap(capturedAbort)
-            let abort = try XCTUnwrap(JSONSerialization.jsonObject(with: abortData) as? [String: Any])
-            let params = try XCTUnwrap(abort["params"] as? [String: String])
-            XCTAssertEqual(params, ["sessionKey": "global", "agentId": "voice", "runId": "run-1"])
-            XCTAssertEqual(delegate.finishes, 1)
-            XCTAssertFalse(delegate.statuses.contains("Listening"))
-        }
-    }
-
-    func testVoiceReplacementPreservesTheLateAcknowledgedRun() async throws {
+    func testStopPreservesTheLateAcknowledgedRun() async throws {
         let held = XCTestExpectation(description: "consult reached Gateway")
-        let aborted = XCTestExpectation(description: "replacement must not abort accepted work")
+        let aborted = XCTestExpectation(description: "End Talk must not abort accepted work")
         aborted.isInverted = true
         let requests = ConsultRequestCapture()
         let socket = GatewayTestWebSocketTask(sendHook: { _, message, _ in
@@ -135,7 +126,7 @@ final class TalkRealtimeConsultCancellationTests: XCTestCase {
             XCTAssertEqual(sent, .completed)
             let capturedID = await requests.requestID(method: "talk.client.toolCall")
             let requestID = try XCTUnwrap(capturedID)
-            talk.stop(preserveRuns: true)
+            talk.stop()
             let ack = try JSONSerialization.data(withJSONObject: [
                 "type": "res", "id": requestID, "ok": true,
                 "payload": ["runId": "run-1", "agentId": "voice", "agentSessionKey": "global"],
@@ -145,6 +136,106 @@ final class TalkRealtimeConsultCancellationTests: XCTestCase {
             XCTAssertEqual(retained, .completed)
             XCTAssertEqual(delegate.finishes, 1)
             XCTAssertFalse(delegate.statuses.contains("Listening"))
+        }
+    }
+
+    func testEndTalkDoesNotSwitchFocusOrAbortMismatchedSessionRun() async throws {
+        let held = XCTestExpectation(description: "consult reached Gateway")
+        let aborted = XCTestExpectation(description: "End Talk must not abort accepted work")
+        aborted.isInverted = true
+        let requests = ConsultRequestCapture()
+        let socket = GatewayTestWebSocketTask(sendHook: { _, message, _ in
+            let data: Data
+            switch message {
+            case let .data(value): data = value
+            case let .string(value): data = Data(value.utf8)
+            @unknown default: return
+            }
+            let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            await requests.append(data)
+            if frame["method"] as? String == "talk.client.toolCall" {
+                held.fulfill()
+            }
+            if frame["method"] as? String == "chat.abort" {
+                aborted.fulfill()
+            }
+        })
+        let delegate = ConsultCancellationDelegate()
+        let previousTalkEnabled = UserDefaults.standard.object(forKey: "talk.enabled")
+        let appModel = NodeAppModel()
+        let gateway = GatewayNodeSession()
+        let talk = TalkRealtimeWebRTCSession(
+            gateway: gateway,
+            sessionKey: "agent:main:watch:call-1",
+            transcriptStore: TalkRealtimeTranscriptStore(),
+            delegate: delegate)
+        RTCInitializeSSL()
+        let factory = RTCPeerConnectionFactory()
+        let peer = try XCTUnwrap(factory.peerConnection(
+            with: RTCConfiguration(),
+            constraints: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil),
+            delegate: nil))
+        defer {
+            appModel.setTalkEnabled(false)
+            if let previousTalkEnabled {
+                UserDefaults.standard.set(previousTalkEnabled, forKey: "talk.enabled")
+            } else {
+                UserDefaults.standard.removeObject(forKey: "talk.enabled")
+            }
+            talk.stop()
+            peer.close()
+        }
+        do {
+            try await gateway.connect(
+                url: XCTUnwrap(URL(string: "ws://talk-test.invalid")),
+                credentials: .init(),
+                connectOptions: GatewayWebSocketTestSupport.identityFreeOperatorConnectOptions,
+                sessionBox: WebSocketSessionBox(session: GatewayTestWebSocketSession(taskFactory: { socket })),
+                onConnected: {},
+                onDisconnected: { _ in },
+                onInvoke: { BridgeInvokeResponse(id: $0.id, ok: true) })
+            appModel.focusChatSession("main")
+            appModel.talkMode.attachGateway(gateway)
+            appModel.talkMode.updateMainSessionKey("agent:main:watch:call-1")
+            appModel.talkMode._test_prepareEnabledRealtimeSessionForClose(direct: talk)
+            let channel = try XCTUnwrap(peer.dataChannel(
+                forLabel: "synthetic-consult",
+                configuration: RTCDataChannelConfiguration()))
+            let event = #"{"type":"response.function_call_arguments.done","call_id":"call-1","#
+                + #""name":"openclaw_agent_consult","arguments":"{\"question\":\"Keep running\"}"}"#
+            talk.dataChannel(channel, didReceiveMessageWith: RTCDataBuffer(data: Data(event.utf8), isBinary: false))
+
+            let sent = await XCTWaiter.fulfillment(of: [held], timeout: 5)
+            XCTAssertEqual(sent, .completed)
+            let capturedID = await requests.requestID(method: "talk.client.toolCall")
+            let requestID = try XCTUnwrap(capturedID)
+
+            // Ending Talk while the composer displays a different session must neither
+            // retarget Talk's session key nor abort the accepted consult.
+            ChatProTab.talkControl(appModel: appModel).toggle("main")
+            XCTAssertFalse(appModel.talkMode.isEnabled)
+            XCTAssertEqual(appModel.talkMode._test_mainSessionKey(), "agent:main:watch:call-1")
+
+            let ack = try JSONSerialization.data(withJSONObject: [
+                "type": "res", "id": requestID, "ok": true,
+                "payload": ["runId": "run-1", "agentId": "voice", "agentSessionKey": "global"],
+            ])
+            socket.emitReceiveSuccess(.data(ack))
+            let retained = await XCTWaiter.fulfillment(of: [aborted], timeout: 1)
+            XCTAssertEqual(retained, .completed)
+            let abortCount = await requests.count(method: "chat.abort")
+            XCTAssertEqual(abortCount, 0)
+
+            // Enabling Talk from the composer still focuses the displayed session.
+            ChatProTab.talkControl(appModel: appModel).toggle("agent:main:other")
+            XCTAssertEqual(appModel.chatSessionKey, "agent:main:other")
+            XCTAssertEqual(appModel.talkMode._test_mainSessionKey(), "agent:main:other")
+            appModel.setTalkEnabled(false)
+            await gateway.disconnect()
+        } catch {
+            appModel.setTalkEnabled(false)
+            await gateway.disconnect()
+            throw error
         }
     }
 
@@ -207,7 +298,7 @@ final class TalkRealtimeConsultCancellationTests: XCTestCase {
                     defaultRealtimeModelIdFallback: "gpt-realtime-2",
                     defaultSilenceTimeoutMs: 900))
                 manager.gatewayTalkPermissionState = .ready
-                await manager.prefetchRealtimeSessionIfReady(reason: "synthetic handoff")
+                await manager.prefetchRealtimeSessionIfReady()
                 let deadline = Date().addingTimeInterval(5)
                 while !manager._test_hasPrefetchedRealtimeSession(), Date() < deadline {
                     try await Task.sleep(for: .milliseconds(10))
@@ -215,8 +306,10 @@ final class TalkRealtimeConsultCancellationTests: XCTestCase {
                 XCTAssertTrue(manager._test_hasPrefetchedRealtimeSession())
                 let currentRoute = await gateway.currentRoute()
                 try manager._test_prepareLiveRealtimeVoiceSession(
-                    gateway: gateway, route: XCTUnwrap(currentRoute),
-                    voiceSessionId: "voice-1", prefetchedVoiceSessionId: "voice-1")
+                    gateway: gateway,
+                    route: XCTUnwrap(currentRoute),
+                    voiceSessionId: "voice-1",
+                    prefetchedVoiceSessionId: "voice-1")
                 manager._test_prepareEnabledRealtimeSessionForClose()
                 try socket.emitReceiveSuccess(.data(JSONSerialization.data(withJSONObject: [
                     "type": "event", "event": "talk.voice.change", "payload": [
@@ -271,8 +364,14 @@ final class TalkRealtimeConsultCancellationTests: XCTestCase {
             for path in ["prefetch", "webrtc", "gateway-relay"] {
                 let created = XCTestExpectation(description: "\(path) create reached Gateway")
                 let requests = ConsultRequestCapture()
+                let manager = TalkModeManager(allowSimulatorCapture: true)
                 let createMethod = path == "gateway-relay" ? "talk.session.create" : "talk.client.create"
-                let socket = GatewayTestWebSocketTask(sendHook: { socket, message, _ in
+                let talkConfig: [String: Any] = ["talk": ["realtime": [
+                    "mode": "realtime", "provider": "openai", "brain": "agent-consult",
+                    "transport": path == "gateway-relay" ? "gateway-relay" : "webrtc",
+                ]]]
+                let talkConfigJSON = try JSONSerialization.data(withJSONObject: talkConfig)
+                let socket = GatewayTestWebSocketTask(sendHook: { [weak manager] socket, message, _ in
                     let data: Data
                     switch message {
                     case let .data(value): data = value
@@ -281,7 +380,25 @@ final class TalkRealtimeConsultCancellationTests: XCTestCase {
                     }
                     let frame = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
                     await requests.append(data)
-                    if frame["method"] as? String == createMethod {
+                    if frame["method"] as? String == "talk.config" {
+                        // Every Talk start reads the current Gateway config.
+                        try socket.emitReceiveSuccess(.data(JSONSerialization.data(withJSONObject: [
+                            "type": "res", "id": XCTUnwrap(frame["id"] as? String), "ok": true,
+                            "payload": ["config": JSONSerialization.jsonObject(with: talkConfigJSON)],
+                        ])))
+                    } else if frame["method"] as? String == createMethod {
+                        // Stop before replying so awaiting start never opens a microphone or provider call.
+                        await manager?.stop()
+                        let payload: [String: Any] = path == "gateway-relay" ? [
+                            "sessionId": "voice-1", "relaySessionId": "voice-1", "provider": "openai",
+                            "mode": "realtime", "transport": "gateway-relay", "brain": "agent-consult",
+                        ] : [
+                            "provider": "openai", "transport": "webrtc", "voiceSessionId": "voice-1",
+                            "clientSecret": "synthetic",
+                        ]
+                        try socket.emitReceiveSuccess(.data(JSONSerialization.data(withJSONObject: [
+                            "type": "res", "id": XCTUnwrap(frame["id"] as? String), "ok": true, "payload": payload,
+                        ])))
                         created.fulfill()
                     } else if ["talk.client.close", "talk.session.close"].contains(frame["method"] as? String ?? "") {
                         let id = try XCTUnwrap(frame["id"] as? String)
@@ -289,7 +406,6 @@ final class TalkRealtimeConsultCancellationTests: XCTestCase {
                     }
                 }, receiveHook: Self.voiceSelectionHello(methods: methods))
                 let gateway = GatewayNodeSession()
-                let manager = TalkModeManager(allowSimulatorCapture: true)
                 do {
                     try await gateway.connect(
                         url: XCTUnwrap(URL(string: "ws://talk-test.invalid")),
@@ -302,22 +418,17 @@ final class TalkRealtimeConsultCancellationTests: XCTestCase {
                     manager.attachGateway(gateway)
                     manager.updateGatewayConnected(true)
                     manager._test_applyLoadedTalkConfig(TalkModeGatewayConfigParser.parse(
-                        config: ["talk": ["realtime": [
-                            "mode": "realtime", "provider": "openai", "brain": "agent-consult",
-                            "transport": path == "gateway-relay" ? "gateway-relay" : "webrtc",
-                        ]]],
+                        config: talkConfig,
                         defaultProvider: "elevenlabs",
                         defaultModelIdFallback: "eleven_v3",
                         defaultRealtimeModelIdFallback: "gpt-realtime-2",
                         defaultSilenceTimeoutMs: 900))
                     manager.gatewayTalkPermissionState = .ready
                     if path != "prefetch" { manager._test_prepareEnabledRealtimeSessionForClose() }
-                    let start = Task { @MainActor in
-                        if path == "prefetch" {
-                            await manager.prefetchRealtimeSessionIfReady(reason: "synthetic compatibility")
-                        } else {
-                            await manager.start()
-                        }
+                    if path == "prefetch" {
+                        await manager.prefetchRealtimeSessionIfReady()
+                    } else {
+                        await manager.start()
                     }
                     let reachedGateway = await XCTWaiter.fulfillment(of: [created], timeout: 5)
                     XCTAssertEqual(reachedGateway, .completed, path)
@@ -337,19 +448,6 @@ final class TalkRealtimeConsultCancellationTests: XCTestCase {
                             path)
                     }
                     XCTAssertNil(params["voiceChangeId"])
-                    // Stop before the create response so this protocol test never opens a microphone or provider call.
-                    manager.stop()
-                    let payload: [String: Any] = path == "gateway-relay" ? [
-                        "sessionId": "voice-1", "relaySessionId": "voice-1", "provider": "openai",
-                        "mode": "realtime", "transport": "gateway-relay", "brain": "agent-consult",
-                    ] : [
-                        "provider": "openai", "transport": "webrtc", "voiceSessionId": "voice-1",
-                        "clientSecret": "synthetic",
-                    ]
-                    try socket.emitReceiveSuccess(.data(JSONSerialization.data(withJSONObject: [
-                        "type": "res", "id": XCTUnwrap(frame["id"] as? String), "ok": true, "payload": payload,
-                    ])))
-                    await start.value
                     await gateway.disconnect()
                 } catch {
                     manager.stop()
@@ -371,7 +469,8 @@ final class TalkRealtimeConsultCancellationTests: XCTestCase {
     }
 
     private static func withSubmittedConsult(
-        socket: GatewayTestWebSocketTask,
+        socket: GatewayTestWebSocketTask? = nil,
+        url: URL? = nil,
         delegate: ConsultCancellationDelegate,
         body: (TalkRealtimeWebRTCSession) async throws -> Void) async throws
     {
@@ -393,10 +492,12 @@ final class TalkRealtimeConsultCancellationTests: XCTestCase {
         }
         do {
             try await gateway.connect(
-                url: XCTUnwrap(URL(string: "ws://talk-test.invalid")),
+                url: url ?? XCTUnwrap(URL(string: "ws://talk-test.invalid")),
                 credentials: .init(),
                 connectOptions: GatewayWebSocketTestSupport.identityFreeOperatorConnectOptions,
-                sessionBox: WebSocketSessionBox(session: GatewayTestWebSocketSession(taskFactory: { socket })),
+                sessionBox: socket.map { task in
+                    WebSocketSessionBox(session: GatewayTestWebSocketSession(taskFactory: { task }))
+                },
                 onConnected: {},
                 onDisconnected: { _ in },
                 onInvoke: { BridgeInvokeResponse(id: $0.id, ok: true) })

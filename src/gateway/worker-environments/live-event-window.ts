@@ -1,12 +1,20 @@
 import type { WorkerLiveEventParams } from "../../../packages/gateway-protocol/src/schema/worker-admission.js";
 import { releaseAgentRunContext } from "../../infra/agent-run-registry.js";
-import type { WorkerLiveTrajectoryRecorder } from "./live-event-projection.js";
-import type { LiveEventTarget } from "./live-event-session-binding.js";
+import {
+  isDefinitiveWorkerTerminalEvent,
+  type WorkerLiveTrajectoryRecorder,
+} from "./live-event-projection.js";
+import type { WorkerTurnTranscriptSource } from "./placement-turn-claim-events.js";
+import type { WorkerReplyMediaPreparer } from "./worker-reply-media.types.js";
+import type { WorkerTurnLiveEventOwner } from "./worker-turn-run-owner.js";
 
 export type PendingLiveEvent = {
   request: WorkerLiveEventParams;
   sizeBytes: number;
   recordApplied?: (event: WorkerLiveEventParams["event"]) => void;
+  runOwner?: WorkerTurnLiveEventOwner;
+  prepareReplyMedia?: WorkerReplyMediaPreparer;
+  source: WorkerTurnTranscriptSource;
 };
 
 export type OwnedLiveRun = {
@@ -15,6 +23,10 @@ export type OwnedLiveRun = {
   emissionMode: "exclusive" | "shared";
   lifecycleGeneration: string;
   trajectoryRecorder: WorkerLiveTrajectoryRecorder;
+  openToolCalls: Map<
+    string,
+    { args: unknown; displayedByParent: boolean; dispatchedTool?: string }
+  >;
 };
 
 export type WorkerLiveCredentialRotation = Readonly<
@@ -38,11 +50,51 @@ export type LiveEventWindow = {
   trajectoryWrites: Set<Promise<void>>;
   runEpoch: number;
   sessionId: string;
-  target: LiveEventTarget;
+  source: WorkerTurnTranscriptSource;
   terminalRuns: Map<string, number>;
 };
 
-// Durable credential renewal keeps the same owner epoch and replay cursor.
+export function releaseWorkerLiveRun(window: LiveEventWindow, runId: string): void {
+  const owned = window.activeRuns.get(runId);
+  if (!owned) {
+    return;
+  }
+  window.activeRuns.delete(runId);
+  releaseAgentRunContext(runId, owned.claimId);
+}
+
+export function fenceReleasedWorkerLiveRun(window: LiveEventWindow, runId: string): void {
+  if (!window.terminalRuns.has(runId)) {
+    window.terminalRuns.set(runId, window.ackedSeq);
+  }
+  releaseWorkerLiveRun(window, runId);
+}
+
+export function hasReachableBufferedTerminal(
+  window: LiveEventWindow,
+  admittedRunId: string,
+  countedRunIds: ReadonlySet<string>,
+  windowSize: number,
+): boolean {
+  for (let seq = window.ackedSeq + 2; seq <= window.ackedSeq + windowSize; seq += 1) {
+    const pending = window.pending.get(seq);
+    if (!pending) {
+      return false;
+    }
+    const pendingRunId = pending.request.runId;
+    if (countedRunIds.has(pendingRunId)) {
+      if (isDefinitiveWorkerTerminalEvent(pending.request.event)) {
+        return true;
+      }
+      continue;
+    }
+    if (pendingRunId !== admittedRunId) {
+      return false;
+    }
+  }
+  return false;
+}
+
 export function rotateWorkerLiveEventCredential(
   window: LiveEventWindow | undefined,
   rotation: WorkerLiveCredentialRotation,
@@ -70,9 +122,6 @@ export function rotateWorkerLiveEventCredential(
       ) {
         return false;
       }
-      // A per-turn credential is an unforgeable process boundary. Retire only
-      // the prior process's transient state and rewind previews to the durable
-      // ACK cursor; cron may intentionally reuse its durable run id.
       for (const [runId, owned] of window.activeRuns) {
         releaseAgentRunContext(runId, owned.claimId);
       }

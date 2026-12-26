@@ -1,212 +1,252 @@
-import { setImmediate } from "node:timers/promises";
+import fs from "node:fs";
+import path from "node:path";
 import { deserialize, serialize } from "node:v8";
 import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
-import { SqliteWorkerError } from "openclaw/plugin-sdk/sqlite-runtime";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { WorkboardSqliteOperations } from "./sqlite-store-contract.js";
+import { useAutoCleanupTempDirTracker } from "openclaw/plugin-sdk/test-env";
+import { afterEach, assert, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   encodeWorkboardSqliteFailure,
   unwrapWorkboardSqliteResult,
   type WorkboardSqliteResult,
 } from "./sqlite-store-errors.js";
 
-const { openSqliteWorkerStore } = vi.hoisted(() => ({ openSqliteWorkerStore: vi.fn() }));
-vi.mock(import("openclaw/plugin-sdk/sqlite-runtime"), async (importOriginal) => ({
+const { openEngineWorkerStore } = vi.hoisted(() => ({ openEngineWorkerStore: vi.fn() }));
+vi.mock(import("openclaw/plugin-sdk/database-engine-runtime"), async (importOriginal) => ({
   ...(await importOriginal()),
-  openSqliteWorkerStore,
+  openEngineWorkerStore,
 }));
-
 import { createWorkboardSqliteStores } from "./sqlite-store.js";
+import { WorkboardStore } from "./store.js";
 
 const workerModuleUrl = new URL("./sqlite-store.worker.ts", import.meta.url);
+const storeOptions = { dbPath: "/unused-workboard-lifecycle.sqlite", workerModuleUrl };
+beforeEach(() => {
+  openEngineWorkerStore.mockReset();
+});
 
-type Request = {
-  [K in keyof WorkboardSqliteOperations]: { type: K; input: WorkboardSqliteOperations[K]["input"] };
-}[keyof WorkboardSqliteOperations];
-
-function workerFixture() {
-  const execute = vi.fn<(request: Request) => Promise<WorkboardSqliteResult<unknown>>>();
-  const release = vi.fn(async () => {});
-  openSqliteWorkerStore.mockResolvedValue({ execute, close: release });
-  const stores = createWorkboardSqliteStores({
-    dbPath: "/unused-workboard-lifecycle.sqlite",
-    workerModuleUrl,
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+function launcher(mode: "idle" | "trial" | "separate profile" | "independent" | "legacy direct") {
+  const state = tempDirs.make("workboard-trial-");
+  vi.stubEnv("OPENCLAW_STATE_DIR", state);
+  vi.stubEnv("OPENCLAW_LAUNCHER_IPC", "1");
+  const keys = ["send", "connected"] as const;
+  for (const key of keys) {
+    const descriptor = Object.getOwnPropertyDescriptor(process, key);
+    Object.defineProperty(process, key, {
+      configurable: true,
+      value: key === "send" ? vi.fn() : true,
+    });
+    onTestFinished(() => {
+      if (descriptor) {
+        Object.defineProperty(process, key, descriptor);
+      } else {
+        Reflect.deleteProperty(process, key);
+      }
+    });
+  }
+  onTestFinished(() => {
+    vi.unstubAllEnvs();
   });
-  return { execute, release, stores };
+  if (mode !== "idle") {
+    const dir = path.join(state, "git-install", "releases");
+    fs.mkdirSync(dir, { recursive: true });
+    const config = path.join(state, "owner.json");
+    if (mode !== "trial") {
+      const root = path.join(dir, "candidate", "openclaw");
+      const slot = path.join(state, "git-install", "openclaw");
+      fs.mkdirSync(root, { recursive: true });
+      fs.symlinkSync(root, slot, "junction");
+      vi.stubEnv("OPENCLAW_STATE_DIR", path.join(state, "other"));
+      vi.stubEnv(
+        "OPENCLAW_CONFIG_PATH",
+        mode === "separate profile" ? config : path.join(state, "independent.json"),
+      );
+      const argv = process.argv;
+      process.argv = [process.execPath, path.join(slot, "dist", "index.js")];
+      onTestFinished(() => {
+        process.argv = argv;
+      });
+    }
+    if (mode === "legacy direct") {
+      vi.stubEnv("OPENCLAW_LAUNCHER_IPC", undefined);
+    }
+    fs.writeFileSync(
+      path.join(dir, ".trial"),
+      JSON.stringify(
+        mode === "legacy direct"
+          ? { attempts: 1, buildId: "candidate", config }
+          : { v: 2, runId: "test-run", phase: "trial", config },
+      ),
+    );
+  }
 }
 
-beforeEach(() => openSqliteWorkerStore.mockReset());
+function workerFixture() {
+  const execute = vi.fn<() => Promise<WorkboardSqliteResult<unknown>>>();
+  const close = vi.fn(async () => {});
+  openEngineWorkerStore.mockResolvedValue({ execute, close });
+  const stores = createWorkboardSqliteStores(storeOptions);
+  return { execute, close, stores };
+}
 
 describe("Workboard SQLite facade cleanup", () => {
-  it("retains its broker reference until the same connection closes successfully", async () => {
-    const lookupResult = createDeferred<WorkboardSqliteResult<unknown>>();
-    const firstClose = createDeferred<WorkboardSqliteResult<unknown>>();
-    const failure = new SqliteWorkerError("connection cleanup failed", "unavailable");
-    const { execute, release, stores } = workerFixture();
-    execute
-      .mockResolvedValueOnce({ ok: true, value: { connection: 7, dataVersion: 4 } })
-      .mockImplementationOnce(() => lookupResult.promise)
-      .mockImplementationOnce(() => firstClose.promise)
-      .mockResolvedValueOnce({ ok: true, value: undefined });
-    await expect(stores.ready).resolves.toBe(4);
-    const lookup = stores.cards.lookup("missing");
-    const closing = stores.close();
-    const rejected = expect(closing).rejects.toBe(failure);
-    expect(stores.close()).toBe(closing);
-    await setImmediate();
-    expect(execute.mock.calls.map(([request]) => request)).toEqual([
-      { type: "connection.open", input: undefined },
-      { type: "cards.lookup", input: { connection: 7, args: ["missing"] } },
-    ]);
-    expect(release).not.toHaveBeenCalled();
-    lookupResult.resolve({ ok: true, value: undefined });
-    await expect(lookup).resolves.toBeUndefined();
-    firstClose.resolve({ ok: false, failure: { error: failure } });
-    await rejected;
-    expect(release).not.toHaveBeenCalled();
-    await expect(stores.cards.lookup("late")).rejects.toThrow("closed");
-
-    const retry = stores.close();
-    expect(stores.close()).toBe(retry);
-    await retry;
-    await stores.close();
-    expect(release).toHaveBeenCalledOnce();
-    expect(openSqliteWorkerStore).toHaveBeenCalledOnce();
-    expect(execute.mock.calls.map(([request]) => request)).toEqual([
-      { type: "connection.open", input: undefined },
-      { type: "cards.lookup", input: { connection: 7, args: ["missing"] } },
-      { type: "connection.close", input: { connection: 7 } },
-      { type: "connection.close", input: { connection: 7 } },
-    ]);
+  it("retains the selected worker when wider lazy options contain a worker URL", async () => {
+    const execute = vi.fn(async () => ({ ok: true, value: [] }));
+    const close = vi.fn(async () => {});
+    openEngineWorkerStore.mockResolvedValue({ execute, close });
+    const options = {
+      lazy: true,
+      workerModuleUrl: new URL("file:///unselected-workboard-worker.mjs"),
+    };
+    const store = WorkboardStore.openSqlite(workerModuleUrl, options);
+    try {
+      await store.ready();
+      expect(openEngineWorkerStore).not.toHaveBeenCalled();
+      await store.list();
+      expect(openEngineWorkerStore).toHaveBeenCalledWith(
+        expect.objectContaining({ moduleUrl: workerModuleUrl }),
+        undefined,
+      );
+    } finally {
+      await store.close();
+    }
+    expect(close).toHaveBeenCalledOnce();
   });
 
-  it("retries broker release without repeating a completed connection close", async () => {
+  it("drains accepted operations before releasing the broker and seals later calls", async () => {
+    const result = createDeferred<WorkboardSqliteResult<unknown>>();
+    const { execute, close, stores } = workerFixture();
+    execute.mockImplementation(() => result.promise);
+    await stores.ready;
+    const lookup = stores.cards.lookup("missing");
+    const closing = stores.close();
+    expect(stores.close()).toBe(closing);
+    await expect(stores.cards.lookup("late")).rejects.toThrow("closed");
+    expect(close).not.toHaveBeenCalled();
+    result.resolve({ ok: true, value: undefined });
+    await expect(lookup).resolves.toBeUndefined();
+    await closing;
+    await stores.close();
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("retains failed broker cleanup for explicit close retry", async () => {
+    const { close, stores } = workerFixture();
     const failure = new Error("broker cleanup failed");
-    const { execute, release, stores } = workerFixture();
-    execute
-      .mockResolvedValueOnce({ ok: true, value: { connection: 7, dataVersion: 4 } })
-      .mockResolvedValueOnce({ ok: true, value: undefined });
-    release.mockRejectedValueOnce(failure);
+    close.mockRejectedValueOnce(failure);
     await stores.ready;
     await expect(stores.close()).rejects.toBe(failure);
     await expect(stores.boards.entries()).rejects.toThrow("closed");
     await stores.close();
     await stores.close();
-    expect(release).toHaveBeenCalledTimes(2);
-    expect(openSqliteWorkerStore).toHaveBeenCalledOnce();
-    expect(execute.mock.calls.map(([request]) => request)).toEqual([
-      { type: "connection.open", input: undefined },
-      { type: "connection.close", input: { connection: 7 } },
-    ]);
+    expect(close).toHaveBeenCalledTimes(2);
   });
 
-  it.each(
-    (["closed", "unavailable", "outcome-unknown"] as const).flatMap((code) =>
-      (["current", "previous"] as const).map((graph) => ({ code, graph })),
-    ),
-  )(
-    "delegates terminal $code from the $graph module graph without replay",
-    async ({ code, graph }) => {
-      const retired = createDeferred<void>();
-      const cleanupFailure = new Error("broker retirement incomplete");
-      class PreviousGraphSqliteWorkerError extends Error {
-        readonly code: string;
-        constructor(failureCode: string) {
-          super("transport stopped");
-          this.code = failureCode;
-        }
-      }
-      const failure =
-        graph === "current"
-          ? new SqliteWorkerError("transport stopped", code)
-          : new PreviousGraphSqliteWorkerError(code);
-      expect(failure instanceof SqliteWorkerError).toBe(graph === "current");
-      const { execute, release, stores } = workerFixture();
-      execute
-        .mockResolvedValueOnce({ ok: true, value: { connection: 7, dataVersion: 4 } })
-        .mockRejectedValueOnce(failure);
-      release.mockRejectedValueOnce(cleanupFailure).mockImplementationOnce(() => retired.promise);
+  it("shares a failed post-commit open and retries on the next request", async () => {
+    launcher("trial");
+    const failure = new Error("migration failed");
+    openEngineWorkerStore.mockRejectedValueOnce(failure);
+    const { stores, execute, close } = workerFixture();
+    execute.mockResolvedValue({ ok: true, value: [] });
+    try {
       await stores.ready;
-      await expect(stores.close()).rejects.toBe(cleanupFailure);
-      let settled = false;
-      const retry = stores.close().then(() => {
-        settled = true;
+      const failed = Promise.all(
+        [stores.cards.entries(), stores.cards.entries()].map((read) =>
+          expect(read).rejects.toBe(failure),
+        ),
+      );
+      process.emit("message", {
+        type: "openclaw.trial",
+        trial: { runId: "test-run", phase: "committed", outcome: { status: "succeeded" } },
       });
-      await setImmediate();
-      expect(settled).toBe(false);
-      expect(execute).toHaveBeenCalledTimes(2);
-      retired.resolve();
-      await retry;
-      await stores.close();
-      expect(release).toHaveBeenCalledTimes(2);
-      expect(execute).toHaveBeenCalledTimes(2);
-      expect(openSqliteWorkerStore).toHaveBeenCalledOnce();
-    },
-  );
-
-  it.each(["overloaded", "SQLITE_BUSY", undefined])(
-    "retains nonterminal rejection %s for explicit retry",
-    async (code) => {
-      const failure = Object.assign(new Error("close refused"), { code });
-      const { execute, release, stores } = workerFixture();
-      execute
-        .mockResolvedValueOnce({ ok: true, value: { connection: 7, dataVersion: 4 } })
-        .mockRejectedValueOnce(failure)
-        .mockResolvedValueOnce({ ok: true, value: undefined });
-      await stores.ready;
-      await expect(stores.close()).rejects.toBe(failure);
-      expect(release).not.toHaveBeenCalled();
-      await stores.close();
-      expect(execute.mock.calls.slice(1).map(([request]) => request)).toEqual([
-        { type: "connection.close", input: { connection: 7 } },
-        { type: "connection.close", input: { connection: 7 } },
+      await failed;
+      expect(openEngineWorkerStore).toHaveBeenCalledOnce();
+      expect(execute).not.toHaveBeenCalled();
+      await expect(Promise.all([stores.cards.entries(), stores.cards.entries()])).resolves.toEqual([
+        [],
+        [],
       ]);
-      expect(release).toHaveBeenCalledOnce();
+      expect(openEngineWorkerStore).toHaveBeenCalledTimes(2);
+    } finally {
+      await stores.close();
+    }
+    expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("closes with a read waiting on a trial and no launcher stop frame", async () => {
+    launcher("trial");
+    const store = WorkboardStore.openSqlite(workerModuleUrl);
+    await store.ready();
+    const read = store.list();
+    await Promise.all([expect(read).rejects.toThrow(), store.close()]);
+    expect(openEngineWorkerStore).not.toHaveBeenCalled();
+  });
+
+  it.each(["commit", "separate profile", "stop", "other"] as const)(
+    "defers trial admission until the matching launcher commits (%s)",
+    async (outcome) => {
+      launcher(outcome === "separate profile" ? outcome : "trial");
+      const commits = outcome === "commit" || outcome === "separate profile";
+      const { stores, execute } = workerFixture();
+      execute.mockResolvedValue({ ok: true, value: [] });
+      try {
+        await stores.ready;
+        const read = stores.cards.entries();
+        expect(openEngineWorkerStore).not.toHaveBeenCalled();
+        process.emit(
+          "message",
+          outcome === "stop"
+            ? { type: "openclaw.stop" }
+            : {
+                type: "openclaw.trial",
+                trial: {
+                  runId: commits ? "test-run" : "other",
+                  phase: "committed",
+                  outcome: { status: "succeeded" },
+                },
+              },
+        );
+        if (commits) {
+          await expect(read).resolves.toEqual([]);
+          expect(openEngineWorkerStore).toHaveBeenCalledOnce();
+        } else {
+          await expect(read).rejects.toThrow("did not commit");
+          expect(openEngineWorkerStore).not.toHaveBeenCalled();
+        }
+      } finally {
+        await stores.close();
+      }
     },
   );
 
-  it("reclaims a failed open while preserving its original initialization error", async () => {
-    const openingFailure = new Error("connection initialization failed");
-    const cleanupFailure = new Error("retained connection cleanup failed");
-    const { execute, release, stores } = workerFixture();
-    execute
-      .mockResolvedValueOnce({
-        ok: false,
-        failure: { error: openingFailure, cleanupConnection: 7 },
-      })
-      .mockResolvedValueOnce({ ok: false, failure: { error: cleanupFailure } })
-      .mockResolvedValueOnce({ ok: true, value: undefined });
-    await expect(stores.ready).rejects.toBe(openingFailure);
-    await expect(stores.cards.entries()).rejects.toBe(openingFailure);
-    expect(release).not.toHaveBeenCalled();
-    await expect(stores.close()).rejects.toBe(cleanupFailure);
-    expect(release).not.toHaveBeenCalled();
-    await expect(stores.ready).rejects.toBe(openingFailure);
-    await expect(stores.close()).resolves.toBeUndefined();
-    await expect(stores.close()).resolves.toBeUndefined();
-    await expect(stores.cards.entries()).rejects.toBe(openingFailure);
-    expect(release).toHaveBeenCalledOnce();
-    expect(openSqliteWorkerStore).toHaveBeenCalledOnce();
-    expect(execute.mock.calls.map(([request]) => request)).toEqual([
-      { type: "connection.open", input: undefined },
-      { type: "connection.close", input: { connection: 7 } },
-      { type: "connection.close", input: { connection: 7 } },
-    ]);
-  });
+  it.each(["absent", "idle", "independent", "legacy direct"] as const)(
+    "preserves initial admission failure outside an owned trial (launcher: %s)",
+    async (mode) => {
+      if (mode !== "absent") {
+        launcher(mode);
+      }
+      const failure = new Error("store initialization failed");
+      openEngineWorkerStore.mockRejectedValue(failure);
+      const stores = createWorkboardSqliteStores(storeOptions);
+      await expect(stores.ready).rejects.toBe(failure);
+      await expect(stores.cards.entries()).rejects.toBe(failure);
+      await stores.close();
+      expect(openEngineWorkerStore).toHaveBeenCalledOnce();
+    },
+  );
 
   it("preserves aggregate error order, cause, and SQLite fields through V8 serialization", () => {
-    const sqlite = Object.assign(new Error("write failed"), {
+    const sqliteFields = {
       name: "StorageFixtureError",
       code: "SQLITE_CONSTRAINT",
       errcode: 19,
       errstr: "constraint failed",
-    });
+    };
+    const sqlite = Object.assign(new Error("write failed"), sqliteFields);
     const failure = new AggregateError(
       [sqlite, new TypeError("cleanup failed")],
       "write and cleanup failed",
-      {
-        cause: sqlite,
-      },
+      { cause: sqlite },
     );
     const encoded: WorkboardSqliteResult<never> = {
       ok: false,
@@ -219,18 +259,10 @@ describe("Workboard SQLite facade cleanup", () => {
     } catch (error) {
       decoded = error;
     }
-    if (!(decoded instanceof AggregateError)) {
-      throw new Error("Expected the transported aggregate failure");
-    }
+    assert(decoded instanceof AggregateError);
     expect(decoded.message).toBe("write and cleanup failed");
     expect(decoded.errors).toHaveLength(2);
-    expect(decoded.errors[0]).toMatchObject({
-      name: "StorageFixtureError",
-      message: "write failed",
-      code: "SQLITE_CONSTRAINT",
-      errcode: 19,
-      errstr: "constraint failed",
-    });
+    expect(decoded.errors[0]).toMatchObject({ ...sqliteFields, message: "write failed" });
     expect(decoded.errors[1]).toBeInstanceOf(TypeError);
     expect(decoded.errors[1].message).toBe("cleanup failed");
     expect(decoded.cause).toBe(decoded.errors[0]);

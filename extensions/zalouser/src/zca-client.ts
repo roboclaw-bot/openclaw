@@ -1,21 +1,16 @@
 import { createRequire } from "node:module";
 import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
-// Zalouser plugin module implements zca client behavior.
-import { TextStyle } from "./zca-constants.js";
+import { fetchWithZaloSendContext } from "./send-context.js";
+import type { ZaloEventMessage } from "./types.js";
 
-type ZcaJsRuntime = Pick<typeof import("zca-js"), "Zalo">;
+type ZcaJsRuntime = { Zalo: ZaloCtor };
 
 const require = createRequire(import.meta.url);
 
-// Keep zca-js behind a runtime boundary so bundled metadata/contracts can load
-// without resolving its optional WebSocket dependency tree. Its CommonJS export
-// supports tough-cookie 6; the ESM export still imports the removed default.
 const loadZcaJsRuntime = createLazyRuntimeModule(async () => {
   const runtime: unknown = require("zca-js");
   return runtime as ZcaJsRuntime;
 });
-
-export { TextStyle };
 
 export type Credentials = {
   imei: string;
@@ -52,6 +47,11 @@ export type Message = {
   data: Record<string, unknown>;
 };
 
+type LoginQRActions = {
+  retry: () => unknown;
+  abort: () => unknown;
+};
+
 export type LoginQRCallbackEvent =
   | {
       type: 0;
@@ -59,19 +59,12 @@ export type LoginQRCallbackEvent =
         code: string;
         image: string;
       };
-      actions: {
-        saveToFile: (qrPath?: string) => Promise<unknown>;
-        retry: () => unknown;
-        abort: () => unknown;
-      };
+      actions: LoginQRActions & { saveToFile: (qrPath?: string) => Promise<unknown> };
     }
   | {
       type: 1;
       data: null;
-      actions: {
-        retry: () => unknown;
-        abort: () => unknown;
-      };
+      actions: LoginQRActions;
     }
   | {
       type: 2;
@@ -79,20 +72,14 @@ export type LoginQRCallbackEvent =
         avatar: string;
         display_name: string;
       };
-      actions: {
-        retry: () => unknown;
-        abort: () => unknown;
-      };
+      actions: LoginQRActions;
     }
   | {
       type: 3;
       data: {
         code: string;
       };
-      actions: {
-        retry: () => unknown;
-        abort: () => unknown;
-      };
+      actions: LoginQRActions;
     }
   | {
       type: 4;
@@ -117,19 +104,17 @@ type Listener = {
   stop(): void;
 };
 
-type DeliveryEventMessage = {
-  msgId: string;
-  cliMsgId: string;
-  uidFrom: string;
-  idTo: string;
-  msgType: string;
-  st: number;
-  at: number;
-  cmd: number;
-  ts: string | number;
-};
-
-type DeliveryEventMessages = DeliveryEventMessage | DeliveryEventMessage[];
+type AttachmentSource =
+  | string
+  | {
+      data: Buffer;
+      filename: `${string}.${string}`;
+      metadata: {
+        totalSize: number;
+        width?: number;
+        height?: number;
+      };
+    };
 
 export type API = {
   listener: Listener;
@@ -173,29 +158,7 @@ export type API = {
     attachment?: Array<{ msgId?: string | number }>;
   }>;
   uploadAttachment(
-    sources:
-      | string
-      | {
-          data: Buffer;
-          filename: `${string}.${string}`;
-          metadata: {
-            totalSize: number;
-            width?: number;
-            height?: number;
-          };
-        }
-      | Array<
-          | string
-          | {
-              data: Buffer;
-              filename: `${string}.${string}`;
-              metadata: {
-                totalSize: number;
-                width?: number;
-                height?: number;
-              };
-            }
-        >,
+    sources: AttachmentSource | AttachmentSource[],
     threadId: string,
     type?: number,
   ): Promise<
@@ -234,13 +197,17 @@ export type API = {
   ): Promise<unknown>;
   sendDeliveredEvent(
     isSeen: boolean,
-    messages: DeliveryEventMessages,
+    messages: ZaloEventMessage | ZaloEventMessage[],
     type?: number,
   ): Promise<unknown>;
-  sendSeenEvent(messages: DeliveryEventMessages, type?: number): Promise<unknown>;
+  sendSeenEvent(messages: ZaloEventMessage | ZaloEventMessage[], type?: number): Promise<unknown>;
 };
 
-type ZaloCtor = new (options?: { logging?: boolean; selfListen?: boolean }) => {
+type ZaloCtor = new (options?: {
+  logging?: boolean;
+  selfListen?: boolean;
+  polyfill?: typeof fetch;
+}) => {
   login(credentials: Credentials): Promise<API>;
   loginQR(
     options?: { userAgent?: string; language?: string; qrPath?: string },
@@ -248,10 +215,7 @@ type ZaloCtor = new (options?: { logging?: boolean; selfListen?: boolean }) => {
   ): Promise<API>;
 };
 
-export async function createZalo(
-  options?: ConstructorParameters<ZaloCtor>[0],
-): Promise<InstanceType<ZaloCtor>> {
-  const zcaJs = await loadZcaJsRuntime();
-  const Zalo = zcaJs.Zalo as ZaloCtor;
-  return new Zalo(options);
+export async function createZalo(): Promise<InstanceType<ZaloCtor>> {
+  const { Zalo } = await loadZcaJsRuntime();
+  return new Zalo({ logging: false, selfListen: false, polyfill: fetchWithZaloSendContext });
 }

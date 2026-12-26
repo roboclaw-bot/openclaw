@@ -10,19 +10,18 @@ import type {
   OutboundGatewayRequest,
   OutboundGatewayRequestContext,
 } from "../../infra/outbound/message-gateway-options.js";
+import { hasInProcessGatewayToolCaller } from "./gateway-caller-availability.js";
 import {
   readGatewayCallOptions,
   resolveGatewayOptions,
   resolveMessageActionAgentRuntimeIdentity,
   resolveMessageActionAgentRuntimeIdentityToken,
-  shouldUseInProcessGatewayTool,
 } from "./gateway.js";
 import {
   bindAgentToolGatewayRequest,
   withAgentToolGatewayRuntimeIdentity,
 } from "./in-process-gateway.js";
 
-/** Capture message routing before preparation can await or the Gateway can retire. */
 export function createMessageToolGateway(
   params: Record<string, unknown>,
   options?: {
@@ -36,63 +35,66 @@ export function createMessageToolGateway(
   invocation?: {
     resolveConfig: () => OpenClawConfig;
     preserveWriteOutcome: boolean;
+    hasScheduledAuthority: boolean;
   },
 ): MessageActionGateway | undefined {
-  const gatewayOpts = readGatewayCallOptions(params);
+  delete params.gatewayUrl;
+  delete params.gatewayToken;
   if (options?.conversationReadOrigin === "direct-operator") {
     return undefined;
   }
-  const boundRequest = shouldUseInProcessGatewayTool(gatewayOpts)
+  const boundRequest = hasInProcessGatewayToolCaller()
     ? withMessageActionInvocationConfig(
         options?.messageActionTurnCapability,
         invocation?.resolveConfig,
         () =>
           bindAgentToolGatewayRequest({
-            revalidateOnCompletion: !invocation?.preserveWriteOutcome,
+            forwardAbortSignal: !invocation?.preserveWriteOutcome,
           }),
       )
     : undefined;
-  const { target, ...connection } = resolveGatewayOptions(gatewayOpts);
-  const callerOwnsTerminalReceipt =
-    !boundRequest &&
-    (target === "remote" ||
-      Boolean(gatewayOpts.gatewayUrl?.trim() || gatewayOpts.gatewayToken?.trim()));
+  const { target, ...connection } = resolveGatewayOptions(readGatewayCallOptions(params));
+  const requireBoundScheduledGateway =
+    invocation?.hasScheduledAuthority === true && !boundRequest
+      ? async <T>(): Promise<T> => {
+          throw new Error("Scheduled message actions require an active bound Gateway.");
+        }
+      : undefined;
   const identityParams = {
-    opts: gatewayOpts,
     target: boundRequest ? ("local" as const) : target,
     turnCapability: options?.messageActionTurnCapability,
     turnCapabilitySessionKey: options?.agentSessionKey,
     runId: options?.runId,
     sessionId: options?.sessionId,
-    callerOwnsTerminalReceipt,
   };
   return {
     ...connection,
     clientName: GATEWAY_CLIENT_IDS.GATEWAY_CLIENT,
     clientDisplayName: "agent",
     mode: GATEWAY_CLIENT_MODES.BACKEND,
-    ...(callerOwnsTerminalReceipt ? { terminalSourceReplyReceiptOwner: "caller" } : {}),
-    ...(boundRequest
-      ? {
-          request: async <T>(
-            request: OutboundGatewayRequest,
-            context?: OutboundGatewayRequestContext,
-          ) => {
-            const identity = await resolveMessageActionAgentRuntimeIdentity({
-              ...identityParams,
-              ...context,
-            });
-            return boundRequest<T>(
-              withAgentToolGatewayRuntimeIdentity(
-                { ...request, signal: request.signal ?? signal },
-                identity,
-              ),
-            );
-          },
-        }
-      : {
-          resolveAgentRuntimeIdentityToken: (context?: OutboundGatewayRequestContext) =>
-            resolveMessageActionAgentRuntimeIdentityToken({ ...identityParams, ...context }),
-        }),
+    ...(requireBoundScheduledGateway
+      ? { request: requireBoundScheduledGateway }
+      : boundRequest
+        ? {
+            request: async <T>(
+              request: OutboundGatewayRequest,
+              context?: OutboundGatewayRequestContext,
+            ) => {
+              const identity = await resolveMessageActionAgentRuntimeIdentity({
+                ...identityParams,
+                ...context,
+              });
+              return boundRequest<T>(
+                withAgentToolGatewayRuntimeIdentity(
+                  { ...request, signal: request.signal ?? signal },
+                  identity,
+                ),
+              );
+            },
+          }
+        : {
+            resolveAgentRuntimeIdentityToken: (context?: OutboundGatewayRequestContext) =>
+              resolveMessageActionAgentRuntimeIdentityToken({ ...identityParams, ...context }),
+          }),
   };
 }

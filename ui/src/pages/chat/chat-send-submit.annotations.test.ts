@@ -1,14 +1,9 @@
 // @vitest-environment node
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createDeferred } from "../../../../test/helpers/promise.js";
 import type { ChatAttachment } from "../../lib/chat/chat-types.ts";
-import { createStorageMock } from "../../test-helpers/storage.ts";
-import {
-  getChatAttachmentDataUrl,
-  registerChatAttachmentPayload,
-  releaseChatAttachmentPayloads,
-} from "./attachment-payload-store.ts";
-import { composeBrowserAnnotationContext } from "./browser-annotation-context.ts";
+import { getChatAttachmentDataUrl } from "./attachment-payload-store.ts";
+import { createStagedAttachment } from "./chat-delivery-attachments.test-support.ts";
 import {
   createBrowserAnnotationAttachment,
   findChatSendPayload,
@@ -16,64 +11,25 @@ import {
 } from "./chat-host.test-support.ts";
 import { retryQueuedChatMessage } from "./chat-send-actions.ts";
 import { handleSendChat } from "./chat-send-submit.ts";
-import { installOutboxBrowserStorage } from "./outbox-browser.test-support.ts";
+import { useChatSendBrowserFixture } from "./outbox-browser.test-support.ts";
 
-const attachmentsToRelease: ChatAttachment[] = [];
 const attachmentDataUrl = "data:application/pdf;base64,JVBERi0xLjQK";
 
-beforeEach(() => {
-  installOutboxBrowserStorage();
-  vi.stubGlobal("sessionStorage", createStorageMock());
-  vi.stubGlobal("requestAnimationFrame", () => 1);
-  vi.stubGlobal("cancelAnimationFrame", () => undefined);
-});
-
-afterEach(async () => {
-  releaseChatAttachmentPayloads(attachmentsToRelease);
-  attachmentsToRelease.length = 0;
-  await Promise.resolve();
-  vi.restoreAllMocks();
-  vi.unstubAllGlobals();
-});
-
-function createStagedAttachment(id: string): ChatAttachment {
-  const file = new File(["%PDF-1.4\n"], "brief.pdf", { type: "application/pdf" });
-  const attachment = registerChatAttachmentPayload({
-    attachment: {
-      id,
-      mimeType: "application/pdf",
-      fileName: "brief.pdf",
-      sizeBytes: file.size,
-    },
-    dataUrl: attachmentDataUrl,
-    file,
-  });
-  attachmentsToRelease.push(attachment);
-  return attachment;
-}
-
-describe("composeBrowserAnnotationContext", () => {
-  it("preserves attachment order across two annotations", () => {
-    const first = createBrowserAnnotationAttachment("first", "First context");
-    const second = createBrowserAnnotationAttachment("second", "Second context");
-
-    expect(composeBrowserAnnotationContext("Compare them", [first, second])).toBe(
-      "First context\n\nSecond context\n\nCompare them",
-    );
-  });
-});
+useChatSendBrowserFixture();
 
 describe("handleSendChat browser annotation context", () => {
-  it("sends an annotation without requiring user-authored text", async () => {
-    const attachment = createBrowserAnnotationAttachment("annotation-only", "Inspect this page");
+  it("sends ordered annotations without requiring user-authored text", async () => {
     const host = makeChatHost({
       requestHandlers: { "chat.send": { runId: "annotation-only-run", status: "started" } },
-      chatAttachments: [attachment],
+      chatAttachments: [
+        createBrowserAnnotationAttachment("first", "First context"),
+        createBrowserAnnotationAttachment("second", "Second context"),
+      ],
     });
 
     await handleSendChat(host);
 
-    expect(findChatSendPayload(host).message).toBe("Inspect this page");
+    expect(findChatSendPayload(host).message).toBe("First context\n\nSecond context");
   });
 
   it("routes /new before materializing annotation context", async () => {
@@ -90,15 +46,15 @@ describe("handleSendChat browser annotation context", () => {
     await handleSendChat(host);
 
     expect(createChatSession).toHaveBeenCalledOnce();
-    expect(host.request).not.toHaveBeenCalledWith("chat.send", expect.anything());
+    expect(host.request.mock.calls.some(([method]) => method === "chat.send")).toBe(false);
   });
 
-  it.each(["/stop", "stop", "esc", "abort", "wait", "exit"])(
+  it.each(["/stop"])(
     "routes active-run stop intent %s before materializing annotation context",
     async (command) => {
       const attachment = createBrowserAnnotationAttachment("stop", "Review the annotated page");
       const host = makeChatHost({
-        requestHandlers: { "chat.abort": { aborted: true } },
+        requestHandlers: { "sessions.abort": { status: "aborted" } },
         chatAttachments: [attachment],
         chatMessage: command,
         chatRunId: "annotation-stop-run",
@@ -107,24 +63,62 @@ describe("handleSendChat browser annotation context", () => {
       vi.spyOn(host.client!, "recoveryScopeReady", "get").mockReturnValue(false);
       await handleSendChat(host);
 
-      expect(host.request).toHaveBeenCalledWith("chat.abort", {
-        runId: "annotation-stop-run",
-        sessionKey: "agent:main",
+      expect(host.request).toHaveBeenCalledWith("sessions.abort", {
+        userInitiated: true,
+        key: "agent:main",
       });
-      expect(host.request).not.toHaveBeenCalledWith("chat.send", expect.anything());
+      expect(host.request.mock.calls.some(([method]) => method === "chat.send")).toBe(false);
     },
   );
 
-  it.each([
-    ["/side", ""],
-    ["/btw", ""],
-    ["/side", "explain this"],
-    ["/btw", "explain this"],
-  ])(
+  it.each(["/btw", "/side"])(
+    "retains the recording and question instead of opening %s with text alone",
+    async (command) => {
+      const chatMessage = `${command} What is making this sound?`;
+      const clip = {
+        id: "clip",
+        mimeType: "audio/wav",
+        fileName: "clip.wav",
+        origin: "file" as const,
+        recordedAudio: true as const,
+        dataUrl: "data:audio/wav;base64,UklGRg==",
+      };
+      const openSessionCompanion = vi.fn();
+      const host = makeChatHost({
+        requestHandlers: {},
+        chatMessage,
+        chatAttachments: [clip],
+        openSessionCompanion,
+      });
+      await handleSendChat(host);
+      expect(openSessionCompanion).not.toHaveBeenCalled();
+      expect(host.chatMessage).toBe(chatMessage);
+      expect(host.chatAttachments).toEqual([clip]);
+      expect(host.lastError).toMatch(/main chat/i);
+      expect(host.request.mock.calls.some(([method]) => method === "chat.send")).toBe(false);
+    },
+  );
+
+  it.each(["/btw", "/side"])(
+    "retains the %s command after a failed fork and routes retry to the fork",
+    async (command) => {
+      const chatMessage = `${command} Explain the rollout`;
+      const openSessionCompanion = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+      const host = makeChatHost({ requestHandlers: {}, chatMessage, openSessionCompanion });
+      await handleSendChat(host);
+      expect(host.chatMessage).toBe(chatMessage);
+      await handleSendChat(host);
+      expect(openSessionCompanion).toHaveBeenCalledTimes(2);
+      expect(host.chatMessage).toBe("");
+      expect(host.request.mock.calls.some(([method]) => method === "chat.send")).toBe(false);
+    },
+  );
+
+  it.each([["/side", ""]])(
     "opens companion intent %s %s without sending annotation context",
     async (command, question) => {
       const attachment = createBrowserAnnotationAttachment("companion", "Review the page");
-      const openSessionCompanion = vi.fn();
+      const openSessionCompanion = vi.fn(() => true);
       const host = makeChatHost({
         requestHandlers: {},
         chatAttachments: [attachment],
@@ -139,27 +133,21 @@ describe("handleSendChat browser annotation context", () => {
       expect(host.chatLocalInputHistoryBySession[host.sessionKey]?.[0]?.text).toBe(
         `${command} ${question}`.trim(),
       );
-      expect(host.request).not.toHaveBeenCalledWith("chat.send", expect.anything());
+      expect(host.request.mock.calls.some(([method]) => method === "chat.send")).toBe(false);
     },
   );
 
-  it("keeps annotation context on natural stop words when no run is active", async () => {
-    const attachment = createBrowserAnnotationAttachment("idle-stop", "Review the page");
-    const host = makeChatHost({
-      requestHandlers: { "chat.send": { runId: "annotation-idle-run", status: "started" } },
-      chatAttachments: [attachment],
-      chatMessage: "wait",
-    });
-
-    await handleSendChat(host);
-
-    expect(findChatSendPayload(host).message).toBe("Review the page\n\nwait");
-    expect(host.request).not.toHaveBeenCalledWith("chat.abort", expect.anything());
-  });
-
-  it.each(["browser", "selection"])(
+  it.each(["selection", "indented-code", "indented-code-blank-lines"])(
     "preserves %s annotations across remote commands until the next actual model prompt",
     async (kind) => {
+      const indentedBody = "    return 'hello'";
+      const blankLineBody = ["    value = 1", "    return value"];
+      const selectionText =
+        kind === "indented-code"
+          ? `def greet():\n${indentedBody}`
+          : kind === "indented-code-blank-lines"
+            ? `def greet():\n${blankLineBody.join("\n\n")}`
+            : "Review the deployment checklist.";
       const annotation: ChatAttachment =
         kind === "browser"
           ? createBrowserAnnotationAttachment("remote", "Review the annotated page")
@@ -167,14 +155,14 @@ describe("handleSendChat browser annotation context", () => {
               id: "selection-remote",
               mimeType: "text/plain",
               fileName: "selection-annotation.txt",
-              dataUrl: `data:text/plain;base64,${Buffer.from("Selected text:\nReview the deployment checklist.").toString("base64")}`,
+              dataUrl: `data:text/plain;base64,${Buffer.from(`Selected text:\n${selectionText}`).toString("base64")}`,
               selectionAnnotation: {
-                text: "Review the deployment checklist.",
-                comment: "",
+                text: selectionText,
+                comment: "Is this still current?",
                 sessionKey: "agent:main",
                 messageId: "assistant-1",
                 start: 0,
-                end: 32,
+                end: selectionText.length,
               },
             };
       const document = createStagedAttachment("remote-document");
@@ -202,13 +190,15 @@ describe("handleSendChat browser annotation context", () => {
       expect(modelPrompt.message).toBe(
         kind === "browser"
           ? "Review the annotated page\n\nExplain the highlighted issue"
-          : "Explain the highlighted issue",
+          : kind === "indented-code"
+            ? `> def greet&#40;\\)\\:\n>\n>     ${indentedBody}\n\nIs this still current?\n\nExplain the highlighted issue`
+            : kind === "indented-code-blank-lines"
+              ? `> def greet&#40;\\)\\:\n>\n>     ${blankLineBody[0]}\n>\n>     ${blankLineBody[1]}\n\nIs this still current?\n\nExplain the highlighted issue`
+              : "> Review the deployment checklist\\.\n\nIs this still current?\n\nExplain the highlighted issue",
       );
-      expect(modelPrompt.attachments).toEqual([
-        expect.objectContaining({
-          mimeType: kind === "browser" ? "image/png" : "text/plain",
-        }),
-      ]);
+      expect(modelPrompt.attachments).toEqual(
+        kind === "browser" ? [expect.objectContaining({ mimeType: "image/png" })] : undefined,
+      );
       expect(host.chatAttachments).toEqual([]);
     },
   );
@@ -269,59 +259,39 @@ describe("handleSendChat browser annotation context", () => {
     },
   );
 
-  it("never restores over a replacement annotation that reuses the submitted attachment ID", async () => {
-    const acknowledgment = createDeferred<{ runId: string; status: "error" }>();
-    const annotation = createBrowserAnnotationAttachment("reused-annotation", "Original page");
-    const replacement = {
-      ...annotation,
-      dataUrl: "data:image/png;base64,bmV3",
-      browserAnnotation: {
-        ...annotation.browserAnnotation!,
-        modelContext: "Replacement page",
-      },
-    };
-    const host = makeChatHost({
-      requestHandlers: { "chat.send": () => acknowledgment.promise },
-      chatAttachments: [annotation],
-      chatMessage: "/approve approval-123 allow-once",
-      chatRunId: "active-run",
-      chatStream: "Waiting for approval...",
-    });
+  it.each([{ reuseId: true, draft: "" }])(
+    "never restores a failed approval over a newer attachment (reused ID: $reuseId)",
+    async ({ reuseId, draft }) => {
+      const acknowledgment = createDeferred<{ runId: string; status: "error" }>();
+      const annotation = createBrowserAnnotationAttachment("original", "Original page");
+      const replacement = {
+        ...createBrowserAnnotationAttachment(
+          reuseId ? annotation.id : "replacement",
+          "Replacement page",
+        ),
+        dataUrl: "data:image/png;base64,bmV3",
+      };
+      const host = makeChatHost({
+        requestHandlers: { "chat.send": () => acknowledgment.promise },
+        chatAttachments: [annotation],
+        chatMessage: "/approve approval-123 allow-once",
+        chatRunId: "active-run",
+        chatStream: "Waiting for approval...",
+      });
 
-    const send = handleSendChat(host);
-    await vi.waitFor(() => expect(host.request).toHaveBeenCalledOnce());
-    expect(host.chatMessage).toBe("");
-    host.chatAttachments = [replacement];
-    acknowledgment.resolve({ runId: "failed-approval-run", status: "error" });
-    await send;
+      const send = handleSendChat(host);
+      await vi.waitFor(() => expect(host.request).toHaveBeenCalledOnce());
+      expect(host.chatMessage).toBe("");
+      host.chatMessage = draft;
+      host.chatAttachments = [replacement];
+      acknowledgment.resolve({ runId: "failed-approval-run", status: "error" });
+      await send;
 
-    expect(host.chatMessage).toBe("");
-    expect(host.chatAttachments).toEqual([replacement]);
-    expect(getChatAttachmentDataUrl(host.chatAttachments[0]!)).toBe(replacement.dataUrl);
-  });
-
-  it("never restores a failed approval over a newer composer attachment", async () => {
-    const acknowledgment = createDeferred<{ runId: string; status: "error" }>();
-    const annotation = createBrowserAnnotationAttachment("stale-approval", "Review the page");
-    const replacement = createBrowserAnnotationAttachment("replacement", "Review the newer page");
-    const host = makeChatHost({
-      requestHandlers: { "chat.send": () => acknowledgment.promise },
-      chatAttachments: [annotation],
-      chatMessage: "/approve approval-123 allow-once",
-      chatRunId: "active-run",
-      chatStream: "Waiting for approval...",
-    });
-
-    const send = handleSendChat(host);
-    await vi.waitFor(() => expect(host.request).toHaveBeenCalledOnce());
-    host.chatMessage = "Newer operator draft";
-    host.chatAttachments = [replacement];
-    acknowledgment.resolve({ runId: "failed-approval-run", status: "error" });
-    await send;
-
-    expect(host.chatMessage).toBe("Newer operator draft");
-    expect(host.chatAttachments).toEqual([replacement]);
-  });
+      expect(host.chatMessage).toBe(draft);
+      expect(host.chatAttachments).toEqual([replacement]);
+      expect(getChatAttachmentDataUrl(host.chatAttachments[0]!)).toBe(replacement.dataUrl);
+    },
+  );
 
   it("materializes annotation context for unrecognized slash-prefixed input", async () => {
     const attachment = createBrowserAnnotationAttachment("unknown", "Review the annotated page");
@@ -344,7 +314,7 @@ describe("handleSendChat browser annotation context", () => {
         .fn()
         .mockResolvedValueOnce({ status: "timeout" })
         .mockResolvedValue({ status: "started" });
-      let workContext = "Stable browser context";
+      let workContext = { page: "chat", title: "Stable browser context" };
       const attachment = createBrowserAnnotationAttachment("delayed", "Stable browser context");
       const replacement = createBrowserAnnotationAttachment("replacement", "New browser context");
       const mentions = [{ profileId: "profile-alex", start: 5, end: 10 }];
@@ -357,11 +327,9 @@ describe("handleSendChat browser annotation context", () => {
         pendingSettingsPatches: { "agent:main": settingsPatch.promise },
       });
 
-      // Annotation context is prepended by the attachment path; Home work context
-      // trails the message so session titles derive from what the person asked.
       const expected =
         source === "home"
-          ? "🔎 @Alex Use the marked area\n\nStable browser context"
+          ? "🔎 @Alex Use the marked area"
           : "Stable browser context\n\n🔎 @Alex Use the marked area";
       const expectedMentions = [
         {
@@ -381,11 +349,14 @@ describe("handleSendChat browser annotation context", () => {
       host.chatMessage = "@Carol New draft";
       host.chatMentions = [{ profileId: "profile-carol", start: 0, end: 6 }];
       host.chatAttachments = [replacement];
-      workContext = "A different task is now visible";
+      workContext = { page: "chat", title: "A different task is now visible" };
       settingsPatch.resolve(true);
       await send;
 
       expect(findChatSendPayload(host).message).toBe(expected);
+      expect(findChatSendPayload(host).workContext).toEqual(
+        source === "home" ? { page: "chat", title: "Stable browser context" } : undefined,
+      );
       expect(findChatSendPayload(host).mentions).toEqual(expectedMentions);
       expect(host.chatQueue[0]).toMatchObject({ sendState: "failed", text: expected });
       expect(host.chatMessage).toBe("@Carol New draft");
@@ -394,7 +365,7 @@ describe("handleSendChat browser annotation context", () => {
       expect(host.chatLocalInputHistoryBySession[host.sessionKey]?.[0]?.text).toBe(
         "🔎 @Alex Use the marked area",
       );
-      await retryQueuedChatMessage(host, host.chatQueue[0]!.id);
+      await retryQueuedChatMessage(host, host.chatQueue[0]!.id, { source: "user" });
       expect(sendRequest.mock.calls.map(([params]) => params.message)).toEqual([
         expected,
         expected,

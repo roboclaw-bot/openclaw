@@ -1,92 +1,126 @@
-/**
- * SQLite persistence adapter for auth profile secrets and runtime state.
- * The public helpers expose raw JSON payloads so normalization stays in the
- * store/state layers that own compatibility rules.
- */
 import path from "node:path";
-import type { DatabaseSync } from "node:sqlite";
 import { safeParseJson } from "@openclaw/normalization-core";
 import { cloneEnvWithPlatformSemantics } from "../../config/config-env-vars.js";
 import { resolveStateDir } from "../../config/paths.js";
 import { sha256HexPrefixCore } from "../../infra/crypto-digest.js";
-import { executeWithCachedStatement } from "../../infra/kysely-sync-cache-state.js";
-import {
-  executeSqliteQuerySync,
-  executeSqliteQueryTakeFirstSync,
-  getNodeSqliteKysely,
-} from "../../infra/kysely-sync.js";
+import { assertEngineStoreExecutionAllowed } from "../../infra/database-engine/admission-scope.js";
+import { getDatabaseEngineInput } from "../../infra/database-engine/context.js";
+import { openNodeSqliteDatabase, resolveExistingSqliteFileUri } from "../../infra/node-sqlite.js";
+import type { EngineConnection } from "../../infra/sql-connection.js";
 import { resolveSqliteDatabaseFilePaths } from "../../infra/sqlite-files.js";
+import { stageSqliteTransactionState } from "../../infra/sqlite-post-commit.js";
+import { openSqliteReadOnlyDatabase } from "../../infra/sqlite-snapshot-source.js";
+import type { DatabaseFileIdentity } from "../../infra/sqlite-worker-identity.js";
 import { normalizeAgentId } from "../../routing/session-key.js";
+import { openAgentEngineStore } from "../../state/openclaw-agent-db-engine.js";
+import { readOpenClawAgentDatabaseIdentity } from "../../state/openclaw-agent-db-identity.js";
+import { agentDatabaseLifecycle } from "../../state/openclaw-agent-db-lifecycle.js";
+import { openOpenClawAgentDatabaseReadOnly } from "../../state/openclaw-agent-db-readonly.js";
 import {
   assertExistingAgentSchemaOwner,
   readExistingAgentSchemaMeta,
 } from "../../state/openclaw-agent-db-schema-helpers.js";
-import type { DB as OpenClawAgentKyselyDatabase } from "../../state/openclaw-agent-db.generated.js";
 import {
   runOpenClawAgentWriteTransaction,
-  withOpenClawAgentDatabaseAsync,
   type OpenClawAgentDatabase,
 } from "../../state/openclaw-agent-db.js";
-import { runOpenClawAgentWriteAdmission } from "../../state/openclaw-agent-write-admission.js";
+import { openClawStateDatabaseCache } from "../../state/openclaw-state-db-cache.js";
+import { readTrackedStateDatabaseIdentity } from "../../state/openclaw-state-db-handle.js";
 import { withExistingOpenClawStateDatabaseReadOnly } from "../../state/openclaw-state-db-readonly.js";
-import type { DB as OpenClawStateKyselyDatabase } from "../../state/openclaw-state-db.generated.js";
 import {
   openOpenClawStateDatabase,
   runOpenClawStateWriteTransaction,
   type OpenClawStateDatabase,
 } from "../../state/openclaw-state-db.js";
+import { resolveOpenClawStateSqlitePath } from "../../state/openclaw-state-db.paths.js";
 import { resolveUserPath } from "../../utils.js";
-import { resolveRegisteredAgentIdForDir } from "../agent-dir-registry.js";
 import {
+  resolveRegisteredAgentIdForDir,
+  resolveRegisteredAgentIdForDirAsync,
+} from "../agent-dir-registry.js";
+import {
+  prepareAuthProfileAuthorizationWrite,
+  readAuthProfileAuthorizationLifetimes,
+} from "./authorization-lifetime.js";
+import {
+  fenceAuthProfileAuthorizationWrite,
+  publishAuthProfileAuthorization,
+} from "./authorization-observation.js";
+import { AUTH_STORE_VERSION } from "./constants.js";
+import { withAuthProfileCredentialOwner } from "./credential-write-custody.js";
+import {
+  getPreparedSharedAuthStoreOwnership,
   resolveSharedAuthStoreOwnership,
   resolveSharedAuthStorePath,
-  type SharedAuthStoreOwnership,
 } from "./path-resolve.js";
-import { prepareFreshSharedAuthStoreWrite } from "./shared-store-bootstrap.js";
+import { prepareSharedAuthStoreOwnershipForNative } from "./path-resolve.native.js";
+import { resolveSharedMainAuthAgentDir } from "./shared-main-dir.js";
+import { prepareFreshSharedAuthStoreWriteAsync } from "./shared-store-bootstrap-async.js";
+import {
+  isSharedAuthProfileWrite,
+  prepareFreshSharedAuthStoreWrite,
+} from "./shared-store-bootstrap.js";
+import { writeAuthProfileJsonCell, deleteAuthProfileJsonCell } from "./sqlite-json-write.js";
+import {
+  inspectAuthProfileJsonCell,
+  inspectAgentAuthProfileJsonCellReadOnly,
+  readAuthProfileJsonCellText,
+  readAuthProfileRows,
+  readAuthProfileRowsReadOnly,
+} from "./sqlite-json.js";
 import {
   acquireAuthProfileReadDatabase,
-  closeAuthProfileReadDatabase,
+  closeAuthProfileReadPool,
   isMissingDatabasePath,
 } from "./sqlite-read-pool.js";
+import type {
+  AuthProfileRowRead,
+  AuthProfileStoreOwner,
+  PersistedAuthProfileStoreInspection,
+  PreparedAuthProfileStoreOwner,
+} from "./types.js";
 
-export { closeAuthProfileReadPool } from "./sqlite-read-pool.js";
+export { closeAuthProfileReadPool };
 
-type AgentAuthProfileDatabase = Pick<
-  OpenClawAgentKyselyDatabase,
-  "auth_profile_store" | "auth_profile_state"
->;
-type SharedAuthProfileDatabase = Pick<OpenClawStateKyselyDatabase, "config_machine_state">;
 export type AuthProfileDatabase = OpenClawAgentDatabase | OpenClawStateDatabase;
 
-/** Internal prepared ownership, carried through commit publication and compensation. */
-export type AuthProfileStoreOwner = {
-  databasePath: string;
-  sharedDatabasePath: string;
-  location: SharedAuthStoreOwnership["location"];
-};
-
-export type PreparedAuthProfileStoreOwner = AuthProfileStoreOwner & { env: NodeJS.ProcessEnv };
+function readNativeAuthProfileIdentity(database: AuthProfileDatabase) {
+  if (!("agentId" in database)) {
+    return readTrackedStateDatabaseIdentity(database.db);
+  }
+  const identity = readOpenClawAgentDatabaseIdentity(database);
+  return {
+    key: `file:${identity.identity}`,
+    canonicalPath: identity.canonicalPath,
+    birthtime: identity.birthtime,
+  };
+}
 
 export function resolveAuthProfileStoreOwner(
   database: AuthProfileDatabase,
   env: NodeJS.ProcessEnv = process.env,
 ): AuthProfileStoreOwner | PreparedAuthProfileStoreOwner {
-  const prepared = authProfileTransactions.get(database)?.owner;
+  const prepared = authProfileTransactions.get(database);
   if (prepared) {
     return prepared;
   }
-  // A supplied shared connection already names its owner; ambient discovery can
-  // select another database (or fail on it) before this connection is ever used.
   if (!("agentId" in database)) {
-    return { databasePath: database.path, sharedDatabasePath: database.path, location: "state-db" };
+    return {
+      databasePath: database.path,
+      sharedDatabasePath: database.path,
+      location: "state-db",
+      databaseIdentity: readNativeAuthProfileIdentity(database),
+    };
   }
   return {
     ...prepareAuthProfileSharedOwner(env),
     databasePath: database.path,
+    databaseIdentity: readNativeAuthProfileIdentity(database),
   };
 }
 
 function prepareAuthProfileSharedOwner(env: NodeJS.ProcessEnv) {
+  prepareSharedAuthStoreOwnershipForNative(env);
   const preparedEnv = cloneEnvWithPlatformSemantics(env);
   preparedEnv.OPENCLAW_STATE_DIR = resolveStateDir(preparedEnv);
   return {
@@ -100,52 +134,7 @@ type AuthProfileDatabaseTarget =
   | { kind: "agent"; agentId: string; path: string; env: NodeJS.ProcessEnv }
   | { kind: "shared-state"; path: string; env: NodeJS.ProcessEnv };
 
-// Auth profiles store one JSON blob for secrets and one JSON blob for runtime
-// state. SQLite owns durability/transactions; JSON shape owns compatibility.
-const PRIMARY_ROW_KEY = "primary";
-// Shared-state auth payloads live in config_machine_state; the keys are listed
-// in STATE_SECRET_CONFIG_STATE_KEY_PREFIXES so git backups never carry them.
-const SHARED_STORE_STATE_KEY = "authProfiles.store";
-const SHARED_STATE_STATE_KEY = "authProfiles.state";
-
-// These run inside the module's own transactions; opening another would nest.
-function readSharedAuthKvCell(db: DatabaseSync, stateKey: string): string | undefined {
-  const row = executeSqliteQueryTakeFirstSync(
-    db,
-    getSharedAuthProfileKysely(db)
-      .selectFrom("config_machine_state")
-      .select("value_json")
-      .where("state_key", "=", stateKey),
-  );
-  return row?.value_json;
-}
-
-function writeSharedAuthKvCell(db: DatabaseSync, stateKey: string, valueJson: string): void {
-  executeSqliteQuerySync(
-    db,
-    getSharedAuthProfileKysely(db)
-      .insertInto("config_machine_state")
-      .values({ state_key: stateKey, value_json: valueJson, updated_at_ms: Date.now() })
-      .onConflict((conflict) =>
-        conflict
-          .column("state_key")
-          .doUpdateSet({ value_json: valueJson, updated_at_ms: Date.now() }),
-      ),
-  );
-}
-
-function deleteSharedAuthKvCell(db: DatabaseSync, stateKey: string): void {
-  executeSqliteQuerySync(
-    db,
-    getSharedAuthProfileKysely(db)
-      .deleteFrom("config_machine_state")
-      .where("state_key", "=", stateKey),
-  );
-}
-const authProfileTransactions = new WeakMap<
-  AuthProfileDatabase,
-  { owner: PreparedAuthProfileStoreOwner }
->();
+const authProfileTransactions = new WeakMap<AuthProfileDatabase, PreparedAuthProfileStoreOwner>();
 
 function inferAgentIdFromDir(agentDir: string): string {
   const normalized = path.normalize(agentDir);
@@ -158,12 +147,13 @@ function inferAgentIdFromDir(agentDir: string): string {
   return `custom-${sha256HexPrefixCore(normalized, 12)}`;
 }
 
-// The auth database lives in the agent dir and shares the openclaw-agent schema
-// so auth store/state can move with the rest of agent-local durable state.
 function resolveAuthProfileDatabaseOptions(
   agentDir?: string,
   env: NodeJS.ProcessEnv = process.env,
 ): AuthProfileDatabaseTarget {
+  if (!agentDir) {
+    prepareSharedAuthStoreOwnershipForNative(env);
+  }
   const pathname = agentDir
     ? resolveAuthProfileDatabasePath(agentDir)
     : resolveSharedAuthStorePath(env);
@@ -179,14 +169,12 @@ function resolveAuthProfileDatabaseOptions(
   };
 }
 
-/** Filename-only consumers do not need reverse agent ownership discovery. */
 export function resolveAuthProfileDatabasePath(agentDir: string): string {
   return agentDir
     ? path.join(resolveUserPath(agentDir), "openclaw-agent.sqlite")
     : resolveSharedAuthStorePath();
 }
 
-/** Resolves the durable agent owner expected for an auth-profile database. */
 export function resolveAuthProfileDatabaseOwnerId(agentDir: string): string {
   const target = resolveAuthProfileDatabaseOptions(agentDir);
   if (target.kind !== "agent") {
@@ -195,31 +183,20 @@ export function resolveAuthProfileDatabaseOwnerId(agentDir: string): string {
   return target.agentId;
 }
 
-/** Resolves the SQLite database and sidecar paths used by auth profiles. */
+export async function resolveAuthProfileDatabaseOwnerIdAsync(agentDir: string): Promise<string> {
+  const directory = path.dirname(resolveAuthProfileDatabasePath(agentDir));
+  return (await resolveRegisteredAgentIdForDirAsync(directory)) ?? inferAgentIdFromDir(directory);
+}
+
 export function resolveAuthProfileDatabaseFilePaths(agentDir: string): string[] {
   return resolveSqliteDatabaseFilePaths(resolveAuthProfileDatabasePath(agentDir));
 }
 
-// Read-only probes must tolerate old/corrupt/missing rows. Coercion happens
-// above this layer; this layer only returns raw JSON-ish payloads.
 function parseJsonCell(raw: string | null | undefined): unknown {
   if (!raw) {
     return null;
   }
   return safeParseJson(raw) ?? null;
-}
-
-type PersistedAuthProfileStoreInspection =
-  | { status: "missing"; reason: "database" | "table" | "row" }
-  | { status: "readable"; raw: unknown }
-  | { status: "unreadable" };
-
-function getAgentAuthProfileKysely(db: DatabaseSync) {
-  return getNodeSqliteKysely<AgentAuthProfileDatabase>(db);
-}
-
-function getSharedAuthProfileKysely(db: DatabaseSync) {
-  return getNodeSqliteKysely<SharedAuthProfileDatabase>(db);
 }
 
 function resolveAuthProfileDatabaseKind(
@@ -235,86 +212,16 @@ function resolveAuthProfileDatabaseKind(
   return resolveAuthProfileDatabaseOptions(agentDir).kind;
 }
 
-function inspectAuthProfileTable(
-  db: DatabaseSync,
-  target: "store" | "state",
-  databaseKind: AuthProfileDatabaseTarget["kind"],
-): PersistedAuthProfileStoreInspection | null {
-  const tableName =
-    databaseKind === "shared-state"
-      ? "config_machine_state"
-      : target === "store"
-        ? "auth_profile_store"
-        : "auth_profile_state";
-  const schemaObject = executeWithCachedStatement(
-    db,
-    "SELECT type FROM sqlite_master WHERE name = ?",
-    [tableName],
-    (statement) => statement.get(tableName),
-  ) as { type?: unknown } | undefined;
-  if (!schemaObject) {
-    // Agent databases shipped before SQLite auth storage do not have these
-    // additive tables until their next writable bootstrap.
-    return { status: "missing", reason: "table" };
-  }
-  return schemaObject.type === "table" ? null : { status: "unreadable" };
-}
-
-function inspectAuthProfileJsonCell(
-  db: DatabaseSync,
-  target: "store" | "state",
-  databaseKind: AuthProfileDatabaseTarget["kind"],
-): PersistedAuthProfileStoreInspection {
-  const tableInspection = inspectAuthProfileTable(db, target, databaseKind);
-  if (tableInspection) {
-    return tableInspection;
-  }
-  let raw: string;
-  if (databaseKind === "shared-state") {
-    const cell = readSharedAuthKvCell(
-      db,
-      target === "store" ? SHARED_STORE_STATE_KEY : SHARED_STATE_STATE_KEY,
-    );
-    if (cell === undefined) {
-      return { status: "missing", reason: "row" };
-    }
-    raw = cell;
-  } else if (target === "store") {
-    const row = executeSqliteQueryTakeFirstSync(
-      db,
-      getAgentAuthProfileKysely(db)
-        .selectFrom("auth_profile_store")
-        .select("store_json")
-        .where("store_key", "=", PRIMARY_ROW_KEY),
-    );
-    if (!row) {
-      return { status: "missing", reason: "row" };
-    }
-    raw = row.store_json;
-  } else {
-    const row = executeSqliteQueryTakeFirstSync(
-      db,
-      getAgentAuthProfileKysely(db)
-        .selectFrom("auth_profile_state")
-        .select("state_json")
-        .where("state_key", "=", PRIMARY_ROW_KEY),
-    );
-    if (!row) {
-      return { status: "missing", reason: "row" };
-    }
-    raw = row.state_json;
-  }
-  try {
-    return { status: "readable", raw: JSON.parse(raw) as unknown };
-  } catch {
-    return { status: "unreadable" };
-  }
-}
-
-/** Validate selected-agent ownership without requiring a current session schema. */
 export function assertAuthProfileStoreAgentOwner(agentDir: string, agentId: string): void {
   const pathname = resolveAuthProfileDatabasePath(agentDir);
-  const acquired = acquireAuthProfileReadDatabase(pathname);
+  if (getDatabaseEngineInput("agent")) {
+    const opened = openOpenClawAgentDatabaseReadOnly({ agentId, path: pathname });
+    if (opened.found) {
+      opened.database.close();
+    }
+    return;
+  }
+  const acquired = acquireAuthProfileReadDatabase(pathname, openSqliteReadOnlyDatabase);
   if (acquired.status === "missing") {
     return;
   }
@@ -328,70 +235,149 @@ export function assertAuthProfileStoreAgentOwner(agentDir: string, agentId: stri
   );
 }
 
-export function inspectAuthProfileJsonCellReadOnly(
-  databaseTarget: Pick<AuthProfileDatabaseTarget, "kind" | "path">,
-  target: "store" | "state",
-): PersistedAuthProfileStoreInspection {
-  if (databaseTarget.kind === "shared-state") {
-    try {
-      return (
-        withExistingOpenClawStateDatabaseReadOnly(
-          ({ db }) => inspectAuthProfileJsonCell(db, target, "shared-state"),
-          { path: databaseTarget.path },
-        ) ?? { status: "missing", reason: "database" }
-      );
-    } catch {
-      return isMissingDatabasePath(databaseTarget.path)
-        ? { status: "missing", reason: "database" }
-        : { status: "unreadable" };
-    }
+function readSelectedAgentAuthDatabase<T>(
+  target: { path: string; env?: NodeJS.ProcessEnv },
+  read: (db: EngineConnection) => T,
+): { value: T } | undefined {
+  assertEngineStoreExecutionAllowed();
+  if (isMissingDatabasePath(target.path)) {
+    return undefined;
   }
-  const acquired = acquireAuthProfileReadDatabase(databaseTarget.path);
-  if (acquired.status === "missing") {
-    return { status: "missing", reason: "database" };
-  }
-  if (acquired.status === "unreadable") {
-    return { status: "unreadable" };
-  }
+  const anchor = openNodeSqliteDatabase(resolveExistingSqliteFileUri(target.path));
+  let database: EngineConnection = anchor;
   try {
-    return inspectAuthProfileJsonCell(acquired.db, target, "agent");
-  } catch {
-    closeAuthProfileReadDatabase(databaseTarget.path);
-    return { status: "unreadable" };
+    database = openAgentEngineStore(anchor, undefined, target.path, true, (connection, error) => {
+      database = connection;
+      throw error;
+    });
+    return { value: read(database) };
+  } finally {
+    try {
+      database.close();
+    } finally {
+      if (database !== anchor && anchor.isOpen) {
+        anchor.close();
+      }
+    }
   }
 }
 
-/** Distinguishes an absent auth row from a present store that could not be read. */
+function readAuthProfileDatabaseReadOnly<T>(
+  databaseTarget: Pick<AuthProfileDatabaseTarget, "kind" | "path"> & { env?: NodeJS.ProcessEnv },
+  reader: {
+    read: (db: EngineConnection, kind: AuthProfileDatabaseTarget["kind"]) => T;
+    readNativeAgent: (databasePath: string) => T;
+    unavailable: (inspection: PersistedAuthProfileStoreInspection) => T;
+  },
+): T {
+  if (databaseTarget.kind === "shared-state") {
+    try {
+      return (
+        withExistingOpenClawStateDatabaseReadOnly(({ db }) => reader.read(db, "shared-state"), {
+          path: databaseTarget.path,
+          ...(databaseTarget.env ? { env: databaseTarget.env } : {}),
+        }) ?? reader.unavailable({ status: "missing", reason: "database" })
+      );
+    } catch {
+      return reader.unavailable(
+        isMissingDatabasePath(databaseTarget.path)
+          ? { status: "missing", reason: "database" }
+          : { status: "unreadable" },
+      );
+    }
+  }
+  if (getDatabaseEngineInput("agent")) {
+    try {
+      return (
+        readSelectedAgentAuthDatabase(databaseTarget, (db) => reader.read(db, "agent"))?.value ??
+        reader.unavailable({ status: "missing", reason: "database" })
+      );
+    } catch {
+      return reader.unavailable({ status: "unreadable" });
+    }
+  }
+  return reader.readNativeAgent(databaseTarget.path);
+}
+
+export function inspectAuthProfileJsonCellReadOnly(
+  databaseTarget: Pick<AuthProfileDatabaseTarget, "kind" | "path"> & { env?: NodeJS.ProcessEnv },
+  target: "store" | "state",
+): PersistedAuthProfileStoreInspection {
+  return readAuthProfileDatabaseReadOnly(databaseTarget, {
+    read: (db, kind) => inspectAuthProfileJsonCell(db, target, kind),
+    readNativeAgent: (databasePath) =>
+      inspectAgentAuthProfileJsonCellReadOnly(databasePath, target, openSqliteReadOnlyDatabase),
+    unavailable: (inspection) => inspection,
+  });
+}
+
+export function readPersistedAuthProfileRows(
+  agentDir?: string,
+  env?: NodeJS.ProcessEnv,
+): AuthProfileRowRead {
+  const target = resolveAuthProfileDatabaseOptions(agentDir, env);
+  return readAuthProfileDatabaseReadOnly(target, {
+    read: (db, kind) => readAuthProfileRows(db, target.path, kind),
+    readNativeAgent: (databasePath) =>
+      readAuthProfileRowsReadOnly(databasePath, openSqliteReadOnlyDatabase),
+    unavailable: (inspection) => ({ store: inspection, state: inspection, cacheable: false }),
+  });
+}
+
+export function readAuthProfileStateJsonTextReadOnly(
+  target: Pick<AuthProfileDatabaseTarget, "kind" | "path"> & { env?: NodeJS.ProcessEnv },
+): string | undefined {
+  if (target.kind === "shared-state") {
+    return withExistingOpenClawStateDatabaseReadOnly(
+      ({ db }) => readAuthProfileJsonCellText(db, "state", "shared-state"),
+      { path: target.path, ...(target.env ? { env: target.env } : {}) },
+    );
+  }
+  if (getDatabaseEngineInput("agent")) {
+    const result = readSelectedAgentAuthDatabase(target, (db) =>
+      readAuthProfileJsonCellText(db, "state", "agent"),
+    );
+    if (!result) {
+      throw new Error("Auth profile rotation-state source is unavailable; retry Doctor.");
+    }
+    return result.value;
+  }
+  const acquired = acquireAuthProfileReadDatabase(target.path, openSqliteReadOnlyDatabase);
+  if (acquired.status !== "readable") {
+    throw new Error("Auth profile rotation-state source is unavailable; retry Doctor.");
+  }
+  return readAuthProfileJsonCellText(acquired.db, "state", "agent");
+}
+
+function inspectPersistedAuthProfileCell(
+  target: "store" | "state",
+  agentDir?: string,
+  database?: Pick<AuthProfileDatabase, "db">,
+): PersistedAuthProfileStoreInspection {
+  if (database) {
+    return inspectAuthProfileJsonCell(
+      database.db,
+      target,
+      resolveAuthProfileDatabaseKind(agentDir, database),
+    );
+  }
+  return inspectAuthProfileJsonCellReadOnly(resolveAuthProfileDatabaseOptions(agentDir), target);
+}
+
 export function inspectPersistedAuthProfileStoreRaw(
   agentDir?: string,
   database?: Pick<AuthProfileDatabase, "db">,
 ): PersistedAuthProfileStoreInspection {
-  if (database) {
-    return inspectAuthProfileJsonCell(
-      database.db,
-      "store",
-      resolveAuthProfileDatabaseKind(agentDir, database),
-    );
-  }
-  return inspectAuthProfileJsonCellReadOnly(resolveAuthProfileDatabaseOptions(agentDir), "store");
+  return inspectPersistedAuthProfileCell("store", agentDir, database);
 }
 
-/** Distinguishes an absent auth-state row from state that could not be read. */
 export function inspectPersistedAuthProfileStateRaw(
   agentDir?: string,
   database?: Pick<AuthProfileDatabase, "db">,
 ): PersistedAuthProfileStoreInspection {
-  if (database) {
-    return inspectAuthProfileJsonCell(
-      database.db,
-      "state",
-      resolveAuthProfileDatabaseKind(agentDir, database),
-    );
-  }
-  return inspectAuthProfileJsonCellReadOnly(resolveAuthProfileDatabaseOptions(agentDir), "state");
+  return inspectPersistedAuthProfileCell("state", agentDir, database);
 }
 
-/** Inspect the shared store for an explicit state root without projecting it to an agent dir. */
 export function inspectPersistedSharedAuthProfileStoreRaw(
   env: NodeJS.ProcessEnv,
 ): PersistedAuthProfileStoreInspection {
@@ -401,7 +387,6 @@ export function inspectPersistedSharedAuthProfileStoreRaw(
   );
 }
 
-/** Inspect shared runtime state for an explicit state root. */
 export function inspectPersistedSharedAuthProfileStateRaw(
   env: NodeJS.ProcessEnv,
 ): PersistedAuthProfileStoreInspection {
@@ -411,193 +396,174 @@ export function inspectPersistedSharedAuthProfileStateRaw(
   );
 }
 
-/** Reads the raw persisted secrets-store payload without coercing the schema. */
+function readPersistedAuthProfileCell(
+  target: "store" | "state",
+  agentDir?: string,
+  database?: AuthProfileDatabase,
+): unknown {
+  if (database) {
+    return parseJsonCell(
+      readAuthProfileJsonCellText(
+        database.db,
+        target,
+        resolveAuthProfileDatabaseKind(agentDir, database),
+      ),
+    );
+  }
+  const result = inspectPersistedAuthProfileCell(target, agentDir);
+  return result.status === "readable" ? result.raw : null;
+}
+
 export function readPersistedAuthProfileStoreRaw(
   agentDir?: string,
   database?: AuthProfileDatabase,
 ): unknown {
-  if (database) {
-    if (resolveAuthProfileDatabaseKind(agentDir, database) === "shared-state") {
-      return parseJsonCell(readSharedAuthKvCell(database.db, SHARED_STORE_STATE_KEY));
-    }
-    const row = executeSqliteQueryTakeFirstSync(
-      database.db,
-      getAgentAuthProfileKysely(database.db)
-        .selectFrom("auth_profile_store")
-        .select("store_json")
-        .where("store_key", "=", PRIMARY_ROW_KEY),
-    );
-    return parseJsonCell(row?.store_json);
-  }
-  const result = inspectAuthProfileJsonCellReadOnly(
-    resolveAuthProfileDatabaseOptions(agentDir),
-    "store",
-  );
-  return result.status === "readable" ? result.raw : null;
+  return readPersistedAuthProfileCell("store", agentDir, database);
 }
 
-/** Reads the raw persisted runtime-state payload without coercing the schema. */
 export function readPersistedAuthProfileStateRaw(
   agentDir?: string,
   database?: AuthProfileDatabase,
 ): unknown {
-  if (database) {
-    if (resolveAuthProfileDatabaseKind(agentDir, database) === "shared-state") {
-      return parseJsonCell(readSharedAuthKvCell(database.db, SHARED_STATE_STATE_KEY));
-    }
-    const row = executeSqliteQueryTakeFirstSync(
-      database.db,
-      getAgentAuthProfileKysely(database.db)
-        .selectFrom("auth_profile_state")
-        .select("state_json")
-        .where("state_key", "=", PRIMARY_ROW_KEY),
-    );
-    return parseJsonCell(row?.state_json);
-  }
-  const result = inspectAuthProfileJsonCellReadOnly(
-    resolveAuthProfileDatabaseOptions(agentDir),
-    "state",
-  );
-  return result.status === "readable" ? result.raw : null;
+  return readPersistedAuthProfileCell("state", agentDir, database);
 }
 
-/** Read the shared credential row for an explicit state root. */
 export function readPersistedSharedAuthProfileStoreRaw(env: NodeJS.ProcessEnv): unknown {
   const result = inspectPersistedSharedAuthProfileStoreRaw(env);
   return result.status === "readable" ? result.raw : null;
 }
 
-/** Read the shared runtime-state row for an explicit state root. */
 export function readPersistedSharedAuthProfileStateRaw(env: NodeJS.ProcessEnv): unknown {
   const result = inspectPersistedSharedAuthProfileStateRaw(env);
   return result.status === "readable" ? result.raw : null;
 }
 
-/** Writes the raw persisted secrets-store payload inside the auth database. */
 export function writePersistedAuthProfileStoreRaw(
   payload: unknown,
   agentDir?: string,
   database?: AuthProfileDatabase,
 ): void {
-  const databaseKind = resolveAuthProfileDatabaseKind(agentDir, database);
-  const write = (target: AuthProfileDatabase) => {
-    if (databaseKind === "shared-state") {
-      writeSharedAuthKvCell(target.db, SHARED_STORE_STATE_KEY, JSON.stringify(payload));
-      return;
-    }
-    executeSqliteQuerySync(
-      target.db,
-      getAgentAuthProfileKysely(target.db)
-        .insertInto("auth_profile_store")
-        .values({
-          store_key: PRIMARY_ROW_KEY,
-          store_json: JSON.stringify(payload),
-          updated_at: Date.now(),
-        })
-        .onConflict((conflict) =>
-          conflict.column("store_key").doUpdateSet({
-            store_json: JSON.stringify(payload),
-            updated_at: Date.now(),
-          }),
-        ),
-    );
-  };
-  if (database) {
-    write(database);
-    return;
-  }
-  runAuthProfileWriteTransaction(agentDir, write);
+  mutateAuthProfileCell("store", payload, agentDir, database);
 }
 
-/** Deletes the persisted secrets-store row while leaving runtime state intact. */
 export function deletePersistedAuthProfileStoreRaw(
   agentDir?: string,
   database?: AuthProfileDatabase,
 ): void {
-  const databaseKind = resolveAuthProfileDatabaseKind(agentDir, database);
-  const remove = (target: AuthProfileDatabase) => {
-    if (databaseKind === "shared-state") {
-      deleteSharedAuthKvCell(target.db, SHARED_STORE_STATE_KEY);
-      return;
-    }
-    executeSqliteQuerySync(
-      target.db,
-      getAgentAuthProfileKysely(target.db)
-        .deleteFrom("auth_profile_store")
-        .where("store_key", "=", PRIMARY_ROW_KEY),
-    );
-  };
-  if (database) {
-    remove(database);
-    return;
-  }
-  runAuthProfileWriteTransaction(agentDir, remove);
+  mutateAuthProfileCell("store", undefined, agentDir, database, true);
 }
 
-/** Writes or deletes the persisted runtime-state payload. */
 export function writePersistedAuthProfileStateRaw(
   payload: unknown,
   agentDir?: string,
   database?: AuthProfileDatabase,
 ): void {
-  const databaseKind = resolveAuthProfileDatabaseKind(agentDir, database);
-  const write = (target: AuthProfileDatabase) => {
-    if (databaseKind === "shared-state") {
-      if (!payload) {
-        deleteSharedAuthKvCell(target.db, SHARED_STATE_STATE_KEY);
-        return;
+  mutateAuthProfileCell("state", payload, agentDir, database, !payload);
+}
+
+function mutateAuthProfileCell(
+  target: "store" | "state",
+  payload: unknown,
+  agentDir: string | undefined,
+  database: AuthProfileDatabase | undefined,
+  deleteRow = false,
+): void {
+  const kind = resolveAuthProfileDatabaseKind(agentDir, database);
+  const write = (owner: AuthProfileDatabase) => {
+    let next = payload;
+    let remove = deleteRow;
+    if (target === "store") {
+      const previous = inspectAuthProfileJsonCell(owner.db, target, kind);
+      if (previous.status === "unreadable") {
+        throw new Error("Auth profile credential store is unreadable");
       }
-      writeSharedAuthKvCell(target.db, SHARED_STATE_STATE_KEY, JSON.stringify(payload));
-      return;
+      const raw = previous.status === "readable" ? previous.raw : undefined;
+      if (remove && Object.keys(readAuthProfileAuthorizationLifetimes(raw)).length) {
+        next = { version: AUTH_STORE_VERSION, profiles: {} };
+        remove = false;
+      }
+      if (!remove) {
+        next = prepareAuthProfileAuthorizationWrite(raw, next);
+      }
     }
-    const db = getAgentAuthProfileKysely(target.db);
-    if (!payload) {
-      executeSqliteQuerySync(
-        target.db,
-        db.deleteFrom("auth_profile_state").where("state_key", "=", PRIMARY_ROW_KEY),
-      );
-      return;
+    let settleAuthorization: ReturnType<typeof fenceAuthProfileAuthorizationWrite> | undefined;
+    const fenceAuthorization = () => {
+      settleAuthorization ??= fenceAuthProfileAuthorizationWrite(owner.path);
+    };
+    if (target === "store" && !owner.db.isTransaction) {
+      fenceAuthorization();
     }
-    executeSqliteQuerySync(
-      target.db,
-      db
-        .insertInto("auth_profile_state")
-        .values({
-          state_key: PRIMARY_ROW_KEY,
-          state_json: JSON.stringify(payload),
-          updated_at: Date.now(),
-        })
-        .onConflict((conflict) =>
-          conflict.column("state_key").doUpdateSet({
-            state_json: JSON.stringify(payload),
-            updated_at: Date.now(),
-          }),
-        ),
-    );
+    try {
+      if (remove) {
+        deleteAuthProfileJsonCell(owner.db, target, kind);
+      } else {
+        writeAuthProfileJsonCell(owner.db, target, kind, next);
+      }
+      if (target === "store") {
+        const publish = () => {
+          publishAuthProfileAuthorization(owner.path, remove ? undefined : next);
+          settleAuthorization?.(true);
+        };
+        if (
+          !stageSqliteTransactionState(owner.db, {
+            stage() {},
+            prepareCommit: fenceAuthorization,
+            commit: publish,
+            rollback: () => settleAuthorization?.(true),
+            invalidate() {
+              fenceAuthorization();
+              settleAuthorization?.(false);
+            },
+          })
+        ) {
+          publish();
+        }
+      }
+    } catch (error) {
+      settleAuthorization?.(false);
+      throw error;
+    }
   };
   if (database) {
     write(database);
-    return;
+  } else {
+    runAuthProfileWriteTransaction(agentDir, write);
   }
-  runAuthProfileWriteTransaction(agentDir, write);
 }
 
 type AuthProfileWriteOptions = {
   env?: NodeJS.ProcessEnv;
   sharedStoreWrite?: boolean;
   stateDir?: string;
+  assertEnvironment?: (env: NodeJS.ProcessEnv) => void;
+  existingDatabaseTarget?: {
+    kind: "agent";
+    agentId: string;
+    path: string;
+    env: NodeJS.ProcessEnv;
+    identity: DatabaseFileIdentity;
+    assertCurrent: () => void;
+  };
 };
 
-function prepareAuthProfileWriteTransaction(
-  agentDir: string | undefined,
+export function prepareAuthProfileWriteEnvironment(
   options: AuthProfileWriteOptions,
-) {
+): NodeJS.ProcessEnv {
   const env = cloneEnvWithPlatformSemantics(options.env ?? process.env);
   if (!options.env && options.stateDir) {
     env.OPENCLAW_STATE_DIR = options.stateDir;
     env.OPENCLAW_AGENT_DIR = undefined;
   }
   env.OPENCLAW_STATE_DIR = resolveStateDir(env);
+  options.assertEnvironment?.(env);
+  return env;
+}
+
+export function prepareAuthProfileWriteTransaction(
+  agentDir: string | undefined,
+  options: AuthProfileWriteOptions,
+  env = prepareAuthProfileWriteEnvironment(options),
+) {
   const sharedStoreWrite = prepareFreshSharedAuthStoreWrite({
     agentDir,
     allowExplicitMain: options.sharedStoreWrite === true,
@@ -607,77 +573,111 @@ function prepareAuthProfileWriteTransaction(
     sharedStoreWrite ? undefined : agentDir,
     env,
   );
-  // Shared-owner discovery may inspect another database; complete it before BEGIN.
   return { databaseTarget, sharedOwner: prepareAuthProfileSharedOwner(env) };
 }
 
-/** Runs an auth-profile database write transaction for store/state updates. */
+export async function prepareAuthProfileWriteTransactionAsync(
+  agentDir: string | undefined,
+  options: AuthProfileWriteOptions,
+  assertCurrent?: () => void,
+  existingDatabaseTarget?: AuthProfileDatabaseTarget,
+) {
+  const env = prepareAuthProfileWriteEnvironment(options);
+  const capturedAgentDir = agentDir ? resolveUserPath(agentDir, env) : undefined;
+  const sharedStoreWrite = await prepareFreshSharedAuthStoreWriteAsync({
+    agentDir: capturedAgentDir,
+    allowExplicitMain: options.sharedStoreWrite === true,
+    env,
+    assertCurrent,
+  });
+  options.assertEnvironment?.(env);
+  assertCurrent?.();
+  const databaseTarget =
+    existingDatabaseTarget ??
+    resolveAuthProfileDatabaseOptions(sharedStoreWrite ? undefined : capturedAgentDir, env);
+  return { databaseTarget, sharedOwner: prepareAuthProfileSharedOwner(env) };
+}
+
+function getCachedAuthProfileWriteConnection(
+  agentDir: string | undefined,
+  options: AuthProfileWriteOptions,
+  env: NodeJS.ProcessEnv,
+) {
+  if (options.existingDatabaseTarget) {
+    return agentDatabaseLifecycle.databases.get(path.resolve(options.existingDatabaseTarget.path))
+      ?.db;
+  }
+  if (
+    agentDir === undefined ||
+    isSharedAuthProfileWrite({
+      agentDir,
+      allowExplicitMain: options.sharedStoreWrite === true,
+      env,
+    })
+  ) {
+    const ownership = getPreparedSharedAuthStoreOwnership(env);
+    if (!ownership || ownership.location === "state-db") {
+      return openClawStateDatabaseCache.peekOpenClawStateDatabaseConnection(
+        resolveOpenClawStateSqlitePath(env),
+      );
+    }
+    return agentDatabaseLifecycle.databases.get(
+      path.resolve(resolveSharedMainAuthAgentDir(env), "openclaw-agent.sqlite"),
+    )?.db;
+  }
+  return agentDatabaseLifecycle.databases.get(
+    path.resolve(resolveAuthProfileDatabasePath(agentDir)),
+  )?.db;
+}
+
 export function runAuthProfileWriteTransaction<T>(
   agentDir: string | undefined,
   operation: (database: AuthProfileDatabase, owner: PreparedAuthProfileStoreOwner) => T,
   options: AuthProfileWriteOptions = {},
 ): T {
-  return runPreparedAuthProfileWriteTransaction(
-    prepareAuthProfileWriteTransaction(agentDir, options),
-    operation,
-  );
-}
-
-/** Queue the physical agent owner; relocated shared-state auth retains its own coordinator. */
-export async function runAuthProfileWriteTransactionAsync<T>(
-  agentDir: string | undefined,
-  operation: (database: AuthProfileDatabase, owner: PreparedAuthProfileStoreOwner) => T,
-  options: AuthProfileWriteOptions = {},
-): Promise<T> {
-  const prepared = prepareAuthProfileWriteTransaction(agentDir, options);
-  const { databaseTarget } = prepared;
-  if (databaseTarget.kind === "shared-state") {
-    return runPreparedAuthProfileWriteTransaction(prepared, operation);
-  }
-  const assertCurrent = () => {
-    // Doctor can relocate the shared base while this writer waits or validates.
-    if (
-      resolveSharedAuthStorePath(prepared.sharedOwner.env) !==
-        prepared.sharedOwner.sharedDatabasePath ||
-      resolveSharedAuthStoreOwnership(prepared.sharedOwner.env).location !==
-        prepared.sharedOwner.location
-    ) {
-      throw new Error("Auth profile shared owner changed before write admission");
-    }
-  };
-  return runOpenClawAgentWriteAdmission(
-    databaseTarget,
-    () =>
-      withOpenClawAgentDatabaseAsync(
-        databaseTarget,
-        // The async owner retains the cached handle through this synchronous transaction.
-        () => runPreparedAuthProfileWriteTransaction(prepared, operation),
-        assertCurrent,
-      ),
-    true,
-  );
-}
-
-function runPreparedAuthProfileWriteTransaction<T>(
-  { databaseTarget, sharedOwner }: ReturnType<typeof prepareAuthProfileWriteTransaction>,
-  operation: (database: AuthProfileDatabase, owner: PreparedAuthProfileStoreOwner) => T,
-): T {
-  const run = (database: AuthProfileDatabase) => {
-    const previous = authProfileTransactions.get(database);
-    const context = previous ?? { owner: { ...sharedOwner, databasePath: database.path } };
-    authProfileTransactions.set(database, context);
-    try {
-      return operation(database, context.owner);
-    } finally {
-      if (!previous) {
-        authProfileTransactions.delete(database);
+  const existing = options.existingDatabaseTarget;
+  const env = existing?.env ?? prepareAuthProfileWriteEnvironment(options);
+  const cachedDatabase = getCachedAuthProfileWriteConnection(agentDir, options, env);
+  return withAuthProfileCredentialOwner(
+    resolveOpenClawStateSqlitePath(env),
+    (retain) => {
+      const { databaseTarget, sharedOwner } = existing
+        ? { databaseTarget: existing, sharedOwner: prepareAuthProfileSharedOwner(env) }
+        : prepareAuthProfileWriteTransaction(agentDir, options, env);
+      const run = (database: AuthProfileDatabase) => {
+        retain?.(database.db);
+        const previous = authProfileTransactions.get(database);
+        const owner = previous ?? {
+          ...sharedOwner,
+          databasePath: database.path,
+          databaseIdentity: readNativeAuthProfileIdentity(database),
+        };
+        authProfileTransactions.set(database, owner);
+        try {
+          return operation(database, owner);
+        } finally {
+          if (!previous) {
+            authProfileTransactions.delete(database);
+          }
+        }
+      };
+      if (databaseTarget.kind === "agent") {
+        return runOpenClawAgentWriteTransaction(run, databaseTarget, {
+          operationLabel: "auth-profiles.write",
+          ...(existing
+            ? {
+                repairAdmission: {
+                  integrityTables: ["auth_profile_store", "auth_profile_state"],
+                  expectedIdentity: existing.identity,
+                  assertCurrent: existing.assertCurrent,
+                },
+              }
+            : {}),
+        });
       }
-    }
-  };
-  if (databaseTarget.kind === "agent") {
-    return runOpenClawAgentWriteTransaction(run, databaseTarget);
-  }
-  const { env } = databaseTarget;
-  const database = openOpenClawStateDatabase({ env, path: databaseTarget.path });
-  return runOpenClawStateWriteTransaction(run, { env, database });
+      const database = openOpenClawStateDatabase({ env, path: databaseTarget.path });
+      return runOpenClawStateWriteTransaction(run, { env, database });
+    },
+    cachedDatabase,
+  );
 }

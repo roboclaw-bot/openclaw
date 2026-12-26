@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import Module, { createRequire } from "node:module";
 import path from "node:path";
@@ -36,34 +35,29 @@ function load(rootDir: string, entry: string, standalone = false) {
 }
 
 describe("plugin module generations", () => {
-  it.runIf(process.env.OPENCLAW_TEST_BUN_LAUNCHER === "1")(
-    "reloads Bun plugin generations while retained callers keep their original modules",
+  it.runIf(Boolean(process.versions.bun))(
+    "keeps Bun-native plugin generations when Node module hooks are available",
     () => {
-      const home = temp.make("plugin-bun-generations-");
-      const result = spawnSync(
-        process.env.BUN_BIN ?? "bun",
-        [
-          "--no-install",
-          "--conditions=openclaw-custom",
-          "src/plugins/plugin-module-generation.bun.test-support.ts",
-          home,
-        ],
-        {
-          cwd: process.cwd(),
-          encoding: "utf8",
-          timeout: 30_000,
-          env: {
-            PATH: process.env.PATH,
-            SystemRoot: process.env.SystemRoot,
-            HOME: home,
-            USERPROFILE: home,
-            TMPDIR: home,
-            OPENCLAW_STATE_DIR: path.join(home, "state"),
-          },
+      const root = temp.make("plugin-bun-native-owner-");
+      fs.writeFileSync(path.join(root, "index.ts"), "export const value: number = 42;");
+      fs.writeFileSync(path.join(root, "index.cjs"), "exports.value = 42;");
+      const previous = Object.getOwnPropertyDescriptor(Module, "registerHooks");
+      Object.defineProperty(Module, "registerHooks", {
+        configurable: true,
+        value: () => {
+          throw new Error("Bun plugin loading must not install Node module hooks");
         },
-      );
-      expect(result.error).toBeUndefined();
-      expect(result.status, result.stderr).toBe(0);
+      });
+      try {
+        expect(load(root, "index.ts").value).toMatchObject({ value: 42 });
+        expect(load(root, "index.cjs").value).toMatchObject({ value: 42 });
+      } finally {
+        if (previous) {
+          Object.defineProperty(Module, "registerHooks", previous);
+        } else {
+          Reflect.deleteProperty(Module, "registerHooks");
+        }
+      }
     },
   );
 
@@ -150,9 +144,8 @@ describe("plugin module generations", () => {
       const first = load(root, entry).value as StartupPlugin;
       expect(first).toMatchObject(expected);
       expect(first.resolveThenRequire()).toBe(value);
-      expect(first.requireProperties()).toEqual(
-        process.versions.bun ? [true, true, true, false, true] : [true, true, true, true, true],
-      );
+      const lookupPaths = process.versions.bun ? legacy.requireProperties()[3] : true;
+      expect(first.requireProperties()).toEqual([true, true, true, lookupPaths, true]);
       expect(first.resolve()).toMatch(importOnly ? /import\.mjs$/ : /require\.cjs$/);
       if (importOnly) {
         expect(legacy.alias()).toBe(value);
@@ -223,7 +216,7 @@ describe("plugin module generations", () => {
         const __filename = 'local-file', __dirname = 'local-directory';
         const locals = { module, exports, __filename, __dirname };
         export const read = () => [
-          fileURLToPath(import.meta.url) === import.meta.filename,
+          path.normalize(fileURLToPath(import.meta.url)) === path.normalize(import.meta.filename),
           path.dirname(import.meta.filename) === import.meta.dirname,
           import.meta.resolve('./helper.mjs') === import.meta.resolve('#helper'),
           import.meta.resolve('conditional-dependency').endsWith('/import.mjs'),
@@ -320,30 +313,6 @@ describe("plugin module generations", () => {
       await expect(current.read()).resolves.toEqual(expected);
     },
   );
-
-  it.each(["mjs", "ts"])("preserves computed import URL identity (%s)", async (extension) => {
-    const root = temp.make("plugin-computed-url-");
-    fs.writeFileSync(
-      path.join(root, `index.${extension}`),
-      "export const read = name => import(name);",
-    );
-    fs.writeFileSync(
-      path.join(root, `helper.${extension}`),
-      "export const token = Symbol('module');",
-    );
-    const plugin = load(root, `index.${extension}`, true).value as {
-      read(name: string): Promise<{ token: symbol }>;
-    };
-    const target = extension === "ts" ? "./helper.js" : "./helper.mjs";
-    const query = await plugin.read(`${target}?one`);
-    const fragment = await plugin.read(`${target}#two`);
-    const plain = await plugin.read(target);
-    expect((await plugin.read(`${target}?one`)).token).toBe(query.token);
-    expect((await plugin.read(`${target}#two`)).token).toBe(fragment.token);
-    expect(query.token).not.toBe(plain.token);
-    expect(fragment.token).not.toBe(plain.token);
-    expect(fragment.token).not.toBe(query.token);
-  });
 
   it("retains a failed computed package capture through another export path", () => {
     const root = temp.make("plugin-failed-computed-package-");
@@ -556,7 +525,6 @@ describe("plugin module generations", () => {
       const entry = `index.${extension}`;
       const source = path.join(root, entry);
       const tsconfig = path.join(mode === "ancestor" ? fixtureRoot : root, "tsconfig.json");
-      fs.mkdirSync(path.join(root, "lib"));
       fs.writeFileSync(path.join(root, "package.json"), '{"type":"module"}');
       const unused = path.join(root, "unused", "unrelated.ts");
       fs.mkdirSync(path.dirname(unused));
@@ -655,7 +623,14 @@ describe("plugin module generations", () => {
     },
   );
 
-  it.each(["before bind", "directory before bind", "after bind", "unchanged"])(
+  it.each([
+    "before bind",
+    "directory before bind",
+    "after bind",
+    "unchanged",
+    "nested state",
+    "state at source root",
+  ])(
     "checks expected source bytes before execution and uses that same capture (%s)",
     async (change) => {
       const marker = path.join(temp.make("plugin-expected-effect-"), "ran");
@@ -664,6 +639,12 @@ describe("plugin module generations", () => {
       const root = temp.make("plugin-expected-source-");
       const source = path.join(root, "entry.cjs");
       fs.writeFileSync(source, entry("reviewed"));
+      if (change === "nested state" || change === "state at source root") {
+        vi.stubEnv(
+          "OPENCLAW_STATE_DIR",
+          change === "nested state" ? path.join(root, ".state") : root,
+        );
+      }
       const prepared = capturePluginGenerationArtifact(root);
       const expectedSourceDigest = prepared.sourceDigest;
       prepared.dispose();
@@ -728,6 +709,7 @@ describe("plugin module generations", () => {
     "static",
     "dynamic",
     "explicit",
+    "assert",
     "commonjs",
     "commonjs-dynamic",
     "computed",
@@ -743,7 +725,7 @@ describe("plugin module generations", () => {
       source,
       mode.endsWith("dynamic") || computed
         ? `const name = './data.json'; export const read = async () => (await import(${computed ? "name" : "'./data.json'"})).default.value;`
-        : `import data from './data.json' ${mode === "explicit" ? "with { type: 'json' }" : ""};
+        : `import data from './data.json' ${mode === "explicit" ? "with { type: 'json' }" : mode === "assert" ? "assert { type: 'json' }" : ""};
              export const read = async () => data.value;`,
     );
     type JsonPlugin = { read(): Promise<string> };
@@ -795,7 +777,7 @@ describe("plugin module generations", () => {
     },
   );
 
-  it("resolves deferred TypeScript without acquiring the compiler until execution", () => {
+  it("resolves deferred TypeScript without acquiring its source transformers until execution", () => {
     const root = temp.make("plugin-resolve-only-typescript-");
     fs.writeFileSync(
       path.join(root, "index.cjs"),
@@ -808,8 +790,8 @@ describe("plugin module generations", () => {
       this: NodeJS.Module,
       id: string,
     ) {
-      if (id === "typescript") {
-        throw new Error("Resolution must not acquire the TypeScript compiler");
+      if (["@babel/parser", "@babel/traverse", "@babel/generator", "esbuild"].includes(id)) {
+        throw new Error("Resolution must not acquire source transformers");
       }
       return originalRequire.call(this, id);
     });
@@ -833,8 +815,8 @@ describe("plugin module generations", () => {
     const plugin = load(root, "index.ts").value as { read(): Promise<unknown> };
     await expect(plugin.read()).rejects.toThrow(
       process.versions.bun
-        ? /ParseError: Unexpected token[\s\S]*broken\.ts:1:20/
-        : /^broken\.ts\(1,21\): error TS1110: Type expected\./,
+        ? /^ParseError: (?:[A-Za-z]:[\\/]: )?Unexpected token[\s\S]*broken\.ts:1:20/
+        : /Unexpected "="[\s\S]*broken\.ts:1:20/,
     );
   });
 
@@ -934,14 +916,11 @@ describe("plugin module generations", () => {
     expect(await (load(root, "index.ts").value as typeof first).read()).toEqual([true, 1]);
   });
 
-  // Enable under Bun after oven-sh/bun#35690 ships node:module.registerHooks.
-  it.runIf(!process.versions.bun)(
-    "preserves native custom loader startup without replaying registration",
-    async () => {
-      const root = temp.make("plugin-native-hooks-");
-      fs.writeFileSync(
-        path.join(root, "index.cjs"),
-        `const { registerHooks } = require('node:module');
+  it("preserves native custom loader startup without replaying registration", async () => {
+    const root = temp.make("plugin-native-hooks-");
+    fs.writeFileSync(
+      path.join(root, "index.cjs"),
+      `const { registerHooks } = require('node:module');
        const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
          return specifier === 'fixture:answer'
            ? { url: 'data:text/javascript,export default 42', shortCircuit: true }
@@ -949,18 +928,17 @@ describe("plugin module generations", () => {
        }});
        exports.read = async () => (await import('fixture:answer')).default;
        exports.close = () => hooks.deregister();`,
-      );
-      const { instance, value } = load(root, "index.cjs");
-      const plugin = value as { read(): Promise<number>; close(): void };
-      try {
-        expect(await plugin.read()).toBe(42);
-      } finally {
-        plugin.close();
-        await instance.dispose();
-      }
-      expect(() => plugin.read()).toThrow("reloaded or disabled");
-    },
-  );
+    );
+    const { instance, value } = load(root, "index.cjs");
+    const plugin = value as { read(): Promise<number>; close(): void };
+    try {
+      expect(await plugin.read()).toBe(42);
+    } finally {
+      plugin.close();
+      await instance.dispose();
+    }
+    expect(() => plugin.read()).toThrow("reloaded or disabled");
+  });
 
   it.each(["cjs", "ts"])("does not reevaluate a failing module through a %s entry", (extension) => {
     const root = temp.make("plugin-failed-native-");

@@ -1,8 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { Value } from "typebox/value";
+import type { ComputerInvokeParams } from "../../../packages/gateway-protocol/src/schema/computer.js";
+import { ComputerTakeControlParamsSchema } from "../../agents/tools/computer-tool-control.js";
+import { isComputerObservationAction } from "../../agents/tools/computer-tool-shared.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import type { AgentRunDelegatedAuthority } from "../../infra/agent-run-authority.types.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
-import type { ComputerUseCapabilityDescriptor } from "../../plugins/computer-use-contract.js";
+import {
+  parseComputerUseCapabilityDescriptor,
+  type ComputerUseCapabilityDescriptor,
+} from "../../plugins/computer-use-contract.js";
 import type {
   PluginNodeHostCommandRegistration,
   PluginRegistry,
@@ -13,7 +20,6 @@ import { computerRunOwner } from "./computer-owner.js";
 import { startComputerHostProcess, type ComputerHostProcess } from "./computer-process.js";
 import {
   ComputerHostFinalizationError,
-  type ComputerHostCommand,
   type ComputerHostExecutionClose,
 } from "./computer-protocol.js";
 import type { HostDesktopService } from "./host-source.js";
@@ -27,31 +33,19 @@ export type GatewayComputerStatus = {
   computerUse?: ComputerUseCapabilityDescriptor;
   error?: string;
 };
-type ComputerInvokeRequest = {
-  command: ComputerHostCommand;
-  params: Record<string, unknown>;
-  generation: string;
+type ComputerInvokeRequest = ComputerInvokeParams & {
   owner: string;
   signal?: AbortSignal;
   ownerSignal?: AbortSignal;
   assertCurrent(): void;
-  timeoutMs?: number;
-  idempotencyKey: string;
 };
-export type GatewayComputerService = {
-  status(): Promise<GatewayComputerStatus>;
-  invoke(request: ComputerInvokeRequest): Promise<unknown>;
-  close(): Promise<void>;
-  revokeRunAuthority(authority: AgentRunDelegatedAuthority): void;
-  preparePluginReload: (params: { changedPluginIds: ReadonlySet<string> }) => {
-    drain: () => Promise<void>;
-    resume: () => void;
-  };
-};
+export type GatewayComputerService = ReturnType<typeof createGatewayComputerService>;
 
 type HostRuntime = {
   provider: PluginNodeHostCommandRegistration;
+  desktopTarget: "native" | "managed";
   prepared: Promise<ComputerUseCapabilityDescriptor>;
+  computerUse?: ComputerUseCapabilityDescriptor;
   process?: ComputerHostProcess;
   desktop?: DesktopComputerLease;
   closed: boolean;
@@ -67,15 +61,21 @@ type HostRuntime = {
   };
 };
 
-/** Owns the Gateway transport, while registered providers retain native action semantics. */
 export function createGatewayComputerService(options: {
   getConfig(): OpenClawConfig;
   getPluginRegistry(): PluginRegistry;
   hostDesktopService?: HostDesktopService;
-}): GatewayComputerService {
+}) {
   let current: HostRuntime | undefined;
   let stopped = false;
   let paused = false;
+  let declaration:
+    | {
+        command: PluginNodeHostCommandRegistration["command"];
+        config: OpenClawConfig;
+        computerUse: ComputerUseCapabilityDescriptor;
+      }
+    | undefined;
 
   const configuredProvider = () => {
     const config = options.getConfig();
@@ -88,10 +88,13 @@ export function createGatewayComputerService(options: {
         plugin?.enabled === true &&
         plugin.status === "loaded" &&
         config.plugins?.enabled !== false &&
-        // Loading a node provider's default policy does not enable Gateway control.
         config.plugins?.entries?.[entry.pluginId]?.enabled === true
       );
     });
+  };
+  const configuredDesktopTarget = (): HostRuntime["desktopTarget"] => {
+    const desktop = options.getConfig().desktop?.host;
+    return desktop?.enabled && desktop.managed && desktop.port === undefined ? "managed" : "native";
   };
   const assertRuntime = (runtime: HostRuntime) => {
     if (
@@ -100,6 +103,7 @@ export function createGatewayComputerService(options: {
       runtime.closed ||
       current !== runtime ||
       configuredProvider()?.command !== runtime.provider.command ||
+      runtime.desktopTarget !== configuredDesktopTarget() ||
       runtime.desktop?.isCurrent() === false ||
       runtime.process?.isCurrent() === false
     ) {
@@ -143,8 +147,6 @@ export function createGatewayComputerService(options: {
       if (!(error instanceof ComputerHostFinalizationError)) {
         throw error;
       }
-      // Physical cleanup is proven; report lost finalization without blocking
-      // the desktop or Gateway shutdown behind a process that has already exited.
       log.warn(error.message);
     }
   };
@@ -158,25 +160,25 @@ export function createGatewayComputerService(options: {
     if (runtime.closed || runtime.execution?.requests.size) {
       return;
     }
-    // Match the provider's five-minute idle execution lifetime. Discovery alone
-    // retains the desktop only for the ordinary observer linger period.
     runtime.idleTimer = setTimeout(
       () => retireInBackground(runtime),
       runtime.execution ? 300_000 : 60_000,
-    );
-    runtime.idleTimer.unref?.();
+    ).unref();
+  };
+  const assertAvailable = () => {
+    if (stopped || paused) {
+      throw new Error(
+        stopped ? "Gateway computer service is stopped" : "Gateway computer provider is reloading",
+      );
+    }
   };
   const prepare = async (): Promise<HostRuntime | undefined> => {
-    if (stopped) {
-      throw new Error("Gateway computer service is stopped");
-    }
-    if (paused) {
-      throw new Error("Gateway computer provider is reloading");
-    }
+    assertAvailable();
     const provider = configuredProvider();
     if (current) {
       if (
         current.provider.command === provider?.command &&
+        current.desktopTarget === configuredDesktopTarget() &&
         !current.closed &&
         current.desktop?.isCurrent() !== false &&
         current.process?.isCurrent() !== false
@@ -195,14 +197,14 @@ export function createGatewayComputerService(options: {
     const prepared = createDeferredCore<ComputerUseCapabilityDescriptor>();
     const runtime: HostRuntime = {
       provider,
+      desktopTarget: configuredDesktopTarget(),
       closed: false,
       prepared: prepared.promise,
     };
     current = runtime;
     const preparation = (async () => {
       let env = process.env;
-      const desktop = options.getConfig().desktop?.host;
-      if (desktop?.enabled && desktop.managed && desktop.port === undefined) {
+      if (runtime.desktopTarget === "managed") {
         if (!options.hostDesktopService) {
           throw new Error("Managed Gateway desktop is unavailable");
         }
@@ -219,6 +221,7 @@ export function createGatewayComputerService(options: {
       });
       const computerUse = await runtime.process.ready;
       assertRuntime(runtime);
+      runtime.computerUse = computerUse;
       return computerUse;
     })();
     void preparation.then(prepared.resolve, prepared.reject);
@@ -234,11 +237,19 @@ export function createGatewayComputerService(options: {
   };
 
   return {
-    preparePluginReload({ changedPluginIds }) {
+    async reconcileRuntimePolicy() {
+      const runtime = current;
+      if (runtime && runtime.desktopTarget !== configuredDesktopTarget()) {
+        await retireForShutdown(runtime);
+      }
+    },
+    preparePluginReload(
+      this: void,
+      { changedPluginIds }: { changedPluginIds: ReadonlySet<string> },
+    ) {
       const provider = current?.provider ?? configuredProvider();
       const affected = provider !== undefined && changedPluginIds.has(provider.pluginId);
       if (affected) {
-        // Fence discovery and input before the reload owner starts asynchronous draining.
         paused = true;
       }
       return {
@@ -254,24 +265,51 @@ export function createGatewayComputerService(options: {
         },
       };
     },
-    async status() {
-      const configured = configuredProvider() !== undefined;
+    async status({ probe = true }: { probe?: boolean } = {}): Promise<GatewayComputerStatus> {
+      const result: GatewayComputerStatus = { configured: false, available: false };
       try {
-        const runtime = await prepare();
-        return runtime?.process
-          ? { configured: true, available: true, computerUse: await runtime.prepared }
-          : { configured: false, available: false };
+        assertAvailable();
+        const runtime = probe ? await prepare() : current;
+        if (runtime) {
+          assertRuntime(runtime);
+          if (runtime.computerUse) {
+            return { configured: true, available: true, computerUse: runtime.computerUse };
+          }
+        }
       } catch (error) {
-        return {
-          configured,
-          available: false,
-          error: error instanceof Error ? error.message : String(error),
-        };
+        result.error = error instanceof Error ? error.message : String(error);
       }
+      const provider = configuredProvider();
+      result.configured = provider !== undefined;
+      try {
+        if (provider) {
+          const config = options.getConfig();
+          if (declaration?.command !== provider.command || declaration.config !== config) {
+            declaration = {
+              command: provider.command,
+              config,
+              computerUse: parseComputerUseCapabilityDescriptor(
+                provider.command.computerUse!({ config, env: process.env }),
+              ),
+            };
+          }
+          result.computerUse = declaration.computerUse;
+        } else {
+          declaration = undefined;
+        }
+      } catch (error) {
+        result.error ??= error instanceof Error ? error.message : String(error);
+      }
+      return result;
     },
-    async invoke(request) {
+    async invoke(request: ComputerInvokeRequest): Promise<unknown> {
       const isClose =
         request.command === "computer.act" && request.params.action === "__close_execution";
+      const isTakeControl =
+        request.command === "computer.act" && request.params.action === "__take_control";
+      if (isTakeControl && !Value.Check(ComputerTakeControlParamsSchema, request.params)) {
+        throw new Error("Invalid computer takeover request");
+      }
       const input = parseNodeWorkerComputerInput(
         JSON.stringify(
           isClose
@@ -281,9 +319,12 @@ export function createGatewayComputerService(options: {
                 reason: request.params.reason ?? "completion",
               }
             : {
-                operation: request.command === "screen.snapshot" ? "snapshot" : "act",
+                operation:
+                  request.command === "screen.snapshot" || isTakeControl ? "snapshot" : "act",
                 providerGeneration: request.generation,
-                params: request.params,
+                params: isTakeControl
+                  ? { executionId: request.params.executionId }
+                  : request.params,
               },
         ),
       );
@@ -291,8 +332,6 @@ export function createGatewayComputerService(options: {
         throw new Error("Invalid computer invocation");
       }
       const runtime = current;
-      // An invocation can use only the generation returned by discovery. It never
-      // starts a replacement desktop for a possibly completed input operation.
       if (!runtime) {
         if (isClose) {
           return { ok: true };
@@ -322,13 +361,37 @@ export function createGatewayComputerService(options: {
         await retire(runtime, { executionId: existing.physicalId, reason: input.reason });
         return { ok: true };
       }
-      if (runtime.closed || !child.isCurrent() || runtime.desktop?.isCurrent() === false) {
+      if (
+        runtime.closed ||
+        runtime.desktopTarget !== configuredDesktopTarget() ||
+        !child.isCurrent() ||
+        runtime.desktop?.isCurrent() === false
+      ) {
         throw new Error("COMPUTER_STALE_OBSERVATION: refresh the Gateway computer before acting");
       }
       assertRuntime(runtime);
       request.assertCurrent();
       request.signal?.throwIfAborted();
       request.ownerSignal?.throwIfAborted();
+      if (isTakeControl) {
+        if (!options.hostDesktopService) {
+          throw new Error("Gateway host desktop takeover is unavailable");
+        }
+        options.hostDesktopService.assertAvailable();
+        options.hostDesktopService.takeControl(
+          JSON.stringify([request.owner, logicalId, request.idempotencyKey]),
+        );
+        return { ok: true };
+      }
+      const isInput =
+        input.operation === "act" &&
+        !isComputerObservationAction(
+          input.params.action,
+          input.params.action === "browser_dialog" ? input.params.dialogAction : undefined,
+        );
+      if (isInput) {
+        options.hostDesktopService?.assertComputerInputAllowed();
+      }
       const onOwnerClosed = () => retireInBackground(runtime);
       const execution = (runtime.execution ??= {
         owner: request.owner,
@@ -361,6 +424,9 @@ export function createGatewayComputerService(options: {
         assertCurrent: () => {
           assertRuntime(runtime);
           request.assertCurrent();
+          if (isInput) {
+            options.hostDesktopService?.assertComputerInputAllowed();
+          }
         },
       });
       execution.requests.set(request.idempotencyKey, { input: signature, result });
@@ -378,7 +444,7 @@ export function createGatewayComputerService(options: {
         await retireForShutdown(current);
       }
     },
-    revokeRunAuthority(authority) {
+    revokeRunAuthority(authority: AgentRunDelegatedAuthority) {
       const runtime = current;
       if (runtime?.execution?.owner === computerRunOwner(authority)) {
         retireInBackground(runtime);

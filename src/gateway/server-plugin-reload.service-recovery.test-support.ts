@@ -1,8 +1,15 @@
 import assert from "node:assert/strict";
 import { describe, expect, it, vi } from "vitest";
+import { withinTest } from "../../test/helpers/promise.js";
+import { createTestCheckpoint, createEnteredGate } from "../agents/entered-gate.test-support.js";
 import { getPluginInstance } from "../plugins/plugin-instance-scope.js";
+import type { PluginServiceSchedulerV1 } from "../plugins/service-scheduler.types.js";
 import { createDeferredCore } from "../shared/deferred.js";
 import { createChannelTestPluginBase } from "../test-utils/channel-plugins.js";
+import {
+  createReloadChannel,
+  observeSettlement,
+} from "./server-plugin-reload.active-call.test-support.js";
 import {
   verifyFailedRecoveryServiceOwnership,
   verifyCandidateCleanupRefusal,
@@ -18,6 +25,327 @@ import {
 
 export function registerPluginServiceRecoveryTests(createRecoveryFixture: RecoveryFixtureFactory) {
   describe("Gateway plugin service recovery ownership", () => {
+    it("keeps the service running until finite background work finishes", async () => {
+      const fixture = await createRecoveryFixture({ abortOnCandidateStart: false });
+      const finish = createDeferredCore();
+      const work = fixture.instance().lifecycle.runInBackgroundContext(() => finish.promise);
+      const reloading = fixture.reload();
+      try {
+        await vi.waitUntil(
+          () =>
+            fixture.firstStop.mock.calls.length ||
+            fixture.owner.getReloadStatus()?.reason?.includes("1 admitted work item"),
+        );
+        expect(fixture.firstStop).not.toHaveBeenCalled();
+      } finally {
+        finish.resolve();
+        await work;
+        await reloading;
+      }
+      expect(fixture.firstStop).toHaveBeenCalledOnce();
+    });
+
+    it.for(["cancellation", "finite poll", "rollback"] as const)(
+      "joins scheduled writes before disposal during %s",
+      async (mode, { signal }) => {
+        vi.useFakeTimers();
+        const entered = createDeferredCore();
+        const cancelled = createTestCheckpoint();
+        const write = createDeferredCore();
+        const events: string[] = [];
+        let scheduling: PluginServiceSchedulerV1 | undefined;
+        const fixture = await createRecoveryFixture({
+          abortOnCandidateStart: false,
+          ...(mode === "rollback"
+            ? {
+                beforePublish: async () => {
+                  throw new Error("replacement rejected");
+                },
+              }
+            : {}),
+          registerFirst(api) {
+            api.registerService({
+              apiVersion: 2,
+              id: "scheduled-writer",
+              start({ scheduler }) {
+                if (scheduling) {
+                  return;
+                }
+                scheduling = scheduler;
+                scheduler.schedule({
+                  id: "poll",
+                  delayMs: 1,
+                  run: async () => {
+                    scheduler.signal.addEventListener("abort", () => cancelled.resolve(), {
+                      once: true,
+                    });
+                    entered.resolve();
+                    if (mode !== "finite poll") {
+                      await cancelled.promise;
+                    }
+                    await write.promise;
+                    events.push("write");
+                  },
+                });
+              },
+            });
+          },
+        });
+        fixture.instance().onModuleDispose(() => {
+          events.push("disposed");
+        });
+        let reloading: Promise<unknown> | undefined;
+        try {
+          await vi.advanceTimersByTimeAsync(1);
+          await withinTest(entered.promise, signal);
+          vi.useRealTimers();
+          reloading = fixture.reload();
+          void reloading.catch(() => {});
+          if (mode === "finite poll") {
+            write.resolve();
+          } else {
+            await cancelled.waitBefore(
+              reloading,
+              "Reload settled before cancelling scheduled work",
+              signal,
+            );
+            write.resolve();
+          }
+          if (mode === "rollback") {
+            await expect(reloading).rejects.toThrow("replacement rejected");
+            expect(fixture.rollbackConfigEffects).toHaveBeenCalledOnce();
+            expect(fixture.firstStart).toHaveBeenCalledTimes(2);
+          } else {
+            await expect(reloading).resolves.toMatchObject({ runtime: { pluginIds: ["first"] } });
+          }
+          expect(events).toEqual(["write", "disposed"]);
+          expect(fixture.siblingStop).not.toHaveBeenCalled();
+        } finally {
+          scheduling?.beginClose();
+          write.resolve();
+          await reloading?.catch(() => {});
+          vi.useRealTimers();
+        }
+      },
+    );
+
+    it("stops services published by deferred startup while reload prepares", async () => {
+      const fixture = await createRecoveryFixture({ abortOnCandidateStart: false });
+      await fixture.owner.currentServices()?.stop();
+      fixture.owner.setServices(null);
+      fixture.firstStop.mockClear();
+      fixture.siblingStop.mockClear();
+      let startupPending = true;
+      await fixture.reload(fixture.getConfig(), ["first"], [], {
+        checkpoint: async () => {
+          if (!startupPending) {
+            return;
+          }
+          startupPending = false;
+          const { startPluginServices } = await import("../plugins/services.js");
+          await startPluginServices({
+            scheduler: fixture.runtime.scheduler,
+            config: fixture.getConfig(),
+            registry: fixture.previousRegistry,
+            workspaceDir: "",
+            onHandle: fixture.owner.setServices,
+          });
+          fixture.expectServices({ firstStart: 2, siblingStart: 2 });
+        },
+      });
+      fixture.expectServices({ firstStop: 1, siblingStop: 0, siblingStart: 2 });
+      await fixture.owner.currentServices()?.stop();
+      fixture.expectServices({ firstStop: 1, siblingStop: 1 });
+      expect(fixture.candidateStop).toHaveBeenCalledOnce();
+    });
+
+    it.each(["settled", "rejected", "deadline"] as const)(
+      "observes shared-deadline service cleanup before restoring channels: %s",
+      async (outcome) => {
+        const gate = createEnteredGate();
+        const laterGate = createEnteredGate();
+        const workRelease = createDeferredCore();
+        let admittedWrite: Promise<void> | undefined;
+        let completedWrites = 0;
+        const disposed: number[] = [];
+        const starts: string[] = [];
+        let registrations = 0;
+        const laterStop = vi.fn(laterGate.wait);
+        const fixture = await createRecoveryFixture({
+          abortOnCandidateStart: false,
+          initialStop: async () => {
+            assert(original);
+            admittedWrite = original.runCleanup(() =>
+              original.runConsumer(async () => {
+                await workRelease.promise;
+                completedWrites += 1;
+              }),
+            );
+            await gate.hold();
+            if (outcome === "rejected") {
+              throw new Error("original cleanup permanently refused");
+            }
+          },
+          register(api, owner) {
+            if (owner !== "first") {
+              return;
+            }
+            const generation = ++registrations;
+            api.lifecycle.onDispose?.(() => {
+              disposed.push(generation);
+            });
+            api.registerService({ id: "later-cleanup", start() {}, stop: laterStop });
+            api.registerChannel({
+              plugin: createReloadChannel(
+                "cleanup-recovery",
+                (account) => {
+                  starts.push(account);
+                },
+                ["default", "parked"],
+              ),
+            });
+          },
+        });
+        const manager = createRecoveryChannelManager(fixture);
+        fixture.runtime.channelManager = manager;
+        await manager.stopChannel("cleanup-recovery", "parked");
+        await manager.startChannel("cleanup-recovery", undefined, {
+          manual: false,
+          preserveManualStop: true,
+        });
+        await vi.waitFor(() => expect(starts).toEqual(["default"]));
+        const original = getPluginInstance(fixture.previousRegistry.plugins[0]!);
+        assert(original);
+        vi.useFakeTimers();
+        const pending = observeSettlement(fixture.reload().catch((error: unknown) => error));
+        try {
+          await gate.entered;
+          await vi.advanceTimersByTimeAsync(5_000);
+          await laterGate.entered;
+          await vi.advanceTimersByTimeAsync(10_000);
+          expect(fixture.candidates).toHaveLength(0);
+          expect(disposed).toEqual([]);
+          expect(registrations).toBe(1);
+          expect(starts).toEqual(["default"]);
+          expect(() => original.run(() => "stale")).toThrow("reloaded or disabled");
+          if (outcome === "deadline") {
+            await vi.advanceTimersByTimeAsync(70_000);
+            expect(pending.settled).toBe(true);
+            expect(fixture.owner.getReloadStatus()?.phase).toBe("failed");
+          } else {
+            expect(pending.settled).toBe(false);
+            expect(fixture.owner.getReloadStatus()?.phase).toBe("recovering");
+          }
+          gate.release();
+          await vi.advanceTimersByTimeAsync(1_000);
+          expect(disposed).toEqual([]);
+          expect(registrations).toBe(1);
+          laterGate.release();
+          await vi.advanceTimersByTimeAsync(1_000);
+          expect(disposed).toEqual([]);
+          expect(registrations).toBe(1);
+          expect(completedWrites).toBe(0);
+          workRelease.resolve();
+          await admittedWrite;
+          expect(completedWrites).toBe(1);
+          await vi.advanceTimersByTimeAsync(10_000);
+          expect(await pending.promise).toMatchObject({
+            details: { committed: false, phase: "drain" },
+          });
+          expect(fixture.firstStop).toHaveBeenCalledOnce();
+          expect(laterStop).toHaveBeenCalledOnce();
+          expect(fixture.siblingStop).not.toHaveBeenCalled();
+          expect(manager.isManuallyStopped("cleanup-recovery", "parked")).toBe(true);
+          if (outcome === "settled") {
+            expect(disposed).toEqual([1]);
+            expect(registrations).toBe(2);
+            expect(starts).toEqual(["default", "default"]);
+            expect(fixture.owner.getReloadStatus()).toBeUndefined();
+            expect(fixture.registryOwner.registry).not.toBe(fixture.previousRegistry);
+          } else {
+            expect(disposed).toEqual([]);
+            expect(registrations).toBe(1);
+            expect(fixture.owner.getReloadStatus()?.phase).toBe("failed");
+            expect(starts).toEqual(["default"]);
+          }
+          expect(manager.getRuntimeSnapshot().reloadingChannels?.size).toBe(0);
+          expect(() => original.run(() => "still stale")).toThrow("reloaded or disabled");
+        } finally {
+          gate.release();
+          laterGate.release();
+          workRelease.resolve();
+          await admittedWrite;
+          await vi.advanceTimersByTimeAsync(80_000);
+          await pending.promise;
+          vi.useRealTimers();
+          await manager.stopChannel("cleanup-recovery");
+        }
+      },
+    );
+
+    it.each(["service", "channel"] as const)(
+      "does not recover a pending service stop mixed with permanent %s failure",
+      async (failureOwner) => {
+        const gate = createEnteredGate();
+        const permanent = new Error("mixed cleanup permanently refused");
+        let registrations = 0;
+        const pendingStop = vi.fn(gate.wait);
+        const fixture = await createRecoveryFixture({
+          abortOnCandidateStart: false,
+          initialStop:
+            failureOwner === "service"
+              ? async () => {
+                  throw permanent;
+                }
+              : pendingStop,
+          register(api, owner) {
+            if (owner !== "first") {
+              return;
+            }
+            registrations += 1;
+            if (failureOwner === "service") {
+              api.registerService({ id: "pending-cleanup", start() {}, stop: pendingStop });
+            } else {
+              api.registerChannel({ plugin: createChannelTestPluginBase({ id: "first" }) });
+            }
+          },
+        });
+        const manager = createRecoveryChannelManager(fixture);
+        fixture.runtime.channelManager = manager;
+        if (failureOwner === "channel") {
+          vi.spyOn(manager, "stopChannel").mockRejectedValueOnce(permanent);
+        }
+        const original = getPluginInstance(fixture.previousRegistry.plugins[0]!);
+        vi.useFakeTimers();
+        const pending = observeSettlement(fixture.reload().catch((error: unknown) => error));
+        try {
+          await gate.entered;
+          await vi.advanceTimersByTimeAsync(15_000);
+          expect(pending.settled).toBe(true);
+          expect(await pending.promise).toMatchObject({
+            details: { committed: false, phase: "drain" },
+          });
+          expect(fixture.owner.getReloadStatus()?.phase).toBe("failed");
+          expect(original?.acceptingCalls).toBe(false);
+          gate.release();
+          await vi.advanceTimersByTimeAsync(70_000);
+          expect(fixture.owner.getReloadStatus()?.phase).toBe("failed");
+          expect(fixture.registryOwner.registry).toBe(fixture.previousRegistry);
+          expect(fixture.candidates).toHaveLength(0);
+          expect(registrations).toBe(1);
+          fixture.expectServices({ firstStart: 1, firstStop: 1 });
+          expect(pendingStop).toHaveBeenCalledOnce();
+          expect(fixture.siblingStop).not.toHaveBeenCalled();
+        } finally {
+          gate.release();
+          await vi.advanceTimersByTimeAsync(70_000);
+          await pending.promise;
+          vi.useRealTimers();
+          await manager.stopChannel("first");
+        }
+      },
+    );
+
     it("restores an unchanged channel after command-owner cleanup fails", async () => {
       const starts = { first: vi.fn(), sibling: vi.fn() };
       const fixture = await createRecoveryFixture({
@@ -33,20 +361,13 @@ export function registerPluginServiceRecoveryTests(createRecoveryFixture: Recove
             });
           }
           api.registerChannel({
-            plugin: {
-              ...createChannelTestPluginBase({
-                id: owner,
-                config: { listAccountIds: () => ["default", "parked"] },
-              }),
-              gateway: {
-                startAccount: async ({ accountId, abortSignal }) => {
-                  starts[owner](accountId);
-                  await new Promise<void>((resolve) => {
-                    abortSignal.addEventListener("abort", () => resolve(), { once: true });
-                  });
-                },
+            plugin: createReloadChannel(
+              owner,
+              (account) => {
+                starts[owner](account);
               },
-            },
+              ["default", "parked"],
+            ),
           });
         },
       });
@@ -68,18 +389,19 @@ export function registerPluginServiceRecoveryTests(createRecoveryFixture: Recove
         await expect(fixture.reload()).rejects.toMatchObject({
           details: { committed: false, phase: "drain" },
         });
-        // Command catalog refresh stops this channel, but its registration is healthy.
+        expect(fixture.rollbackConfigEffects).toHaveBeenCalledOnce();
         expect(manager.getRuntimeSnapshot().reloadingChannels?.has("sibling")).toBe(false);
         expect(manager.hasCurrentAccountTask("sibling", "default")).toBe(true);
-        await vi.waitFor(() => expect(starts.sibling).toHaveBeenCalledTimes(2));
-        expect(starts.sibling.mock.calls).toEqual([["default"], ["default"]]);
+        await vi.waitFor(() =>
+          expect(starts.sibling.mock.calls).toEqual([["default"], ["default"]]),
+        );
         expect(manager.isManuallyStopped("sibling", "parked")).toBe(true);
         expect(
           fixture.registryOwner.registry.plugins.find((record) => record.id === "sibling"),
         ).toBe(sibling);
-        expect(fixture.siblingStart).toHaveBeenCalledOnce();
-        expect(fixture.siblingStop).not.toHaveBeenCalled();
-        await expect(manager.startChannel("first")).rejects.toThrow("plugins are reloading");
+        fixture.expectServices({ siblingStart: 1, siblingStop: 0 });
+        expect(manager.getRuntimeSnapshot().reloadingChannels?.size).toBe(0);
+        await expect(manager.startChannel("first")).rejects.toThrow("reloaded or disabled");
         expect(starts.first).toHaveBeenCalledOnce();
         expect(fixture.candidates).toHaveLength(0);
       } finally {
@@ -89,8 +411,14 @@ export function registerPluginServiceRecoveryTests(createRecoveryFixture: Recove
     });
 
     it("restores prepared config effects when channel admission cannot pause", async () => {
-      const rollback = vi.fn(async () => {});
-      const fixture = await createRecoveryFixture({ prepareConfigEffects: () => rollback });
+      const rollback = vi.fn(async () => {
+        for (const record of fixture.previousRegistry.plugins) {
+          getPluginInstance(record)?.retainWork()();
+        }
+      });
+      const fixture = await createRecoveryFixture({
+        prepareConfigEffects: () => ({ retire: () => {}, rollback }),
+      });
       const failure = new Error("fixture channel pause failed");
       vi.spyOn(fixture.runtime.channelManager, "pauseChannelStarts").mockImplementationOnce(() => {
         throw failure;
@@ -106,19 +434,19 @@ export function registerPluginServiceRecoveryTests(createRecoveryFixture: Recove
     it.each(["restored", "failed"] as const)(
       "settles prepared config effects only after plugin rollback is %s",
       async (restoration) => {
-        const recoveryStarted = createDeferredCore();
-        const releaseRecovery = createDeferredCore();
+        const recoveryGate = createEnteredGate();
         const rollback = vi.fn(async () => {
           const record = fixture.registryOwner.registry.plugins.find(
             (plugin) => plugin.id === "first",
           );
-          expect(record && getPluginInstance(record)?.acceptingCalls).toBe(true);
+          if (restoration === "restored") {
+            expect(record && getPluginInstance(record)?.acceptingCalls).toBe(true);
+          }
         });
         const fixture = await createRecoveryFixture({
-          prepareConfigEffects: () => rollback,
+          prepareConfigEffects: () => ({ retire: () => {}, rollback }),
           recoveryStart: async () => {
-            recoveryStarted.resolve();
-            await releaseRecovery.promise;
+            await recoveryGate.hold();
             if (restoration === "failed") {
               throw new Error("fixture recovery failed");
             }
@@ -126,13 +454,13 @@ export function registerPluginServiceRecoveryTests(createRecoveryFixture: Recove
         });
         const reloading = fixture.reload().catch((error: unknown) => error);
         try {
-          await recoveryStarted.promise;
+          await recoveryGate.entered;
           expect(rollback).not.toHaveBeenCalled();
-          releaseRecovery.resolve();
+          recoveryGate.release();
           expect(await reloading).toMatchObject({ details: { committed: false } });
-          expect(rollback).toHaveBeenCalledTimes(restoration === "restored" ? 1 : 0);
+          expect(rollback).toHaveBeenCalledOnce();
         } finally {
-          releaseRecovery.resolve();
+          recoveryGate.release();
           await reloading;
         }
       },
@@ -141,22 +469,18 @@ export function registerPluginServiceRecoveryTests(createRecoveryFixture: Recove
     it.each(["prepare", "drain", "publish", "committed"] as const)(
       "preserves the committed owner when its invoker closes during %s",
       async (boundary) => {
-        const entered = createDeferredCore();
-        const release = createDeferredCore();
+        const gate = createEnteredGate();
         const failure = new Error("plugin invoker closed");
         let invokerOpen = true;
-        const pause = async () => {
-          entered.resolve();
-          await release.promise;
-        };
+
         const candidateStart = vi.fn();
         const fixture = await createRecoveryFixture({
           abortOnCandidateStart: false,
           candidateStart,
-          ...(boundary === "prepare" ? { checkpoint: pause } : {}),
-          ...(boundary === "drain" ? { initialStop: pause } : {}),
-          ...(boundary === "publish" ? { beforePublish: pause } : {}),
-          ...(boundary === "committed" ? { afterPublish: pause } : {}),
+          ...(boundary === "prepare" ? { checkpoint: gate.wait } : {}),
+          ...(boundary === "drain" ? { initialStop: gate.wait } : {}),
+          ...(boundary === "publish" ? { beforePublish: gate.wait } : {}),
+          ...(boundary === "committed" ? { afterPublish: gate.wait } : {}),
           assertInvokerOwned: () => {
             if (!invokerOpen) {
               throw failure;
@@ -166,13 +490,13 @@ export function registerPluginServiceRecoveryTests(createRecoveryFixture: Recove
         const pending = fixture.reload().catch((error: unknown) => error);
         try {
           await Promise.race([
-            entered.promise,
+            gate.entered,
             pending.then(() => {
               throw new Error("plugin reload completed before its pause");
             }),
           ]);
           invokerOpen = false;
-          release.resolve();
+          gate.release();
           const result = await pending;
           if (boundary === "committed") {
             expect(result).toMatchObject({
@@ -200,10 +524,9 @@ export function registerPluginServiceRecoveryTests(createRecoveryFixture: Recove
           expect(candidateStart).toHaveBeenCalledTimes(
             boundary === "publish" || boundary === "committed" ? 1 : 0,
           );
-          expect(fixture.siblingStart).toHaveBeenCalledOnce();
-          expect(fixture.siblingStop).not.toHaveBeenCalled();
+          fixture.expectServices({ siblingStart: 1, siblingStop: 0 });
         } finally {
-          release.resolve();
+          gate.release();
           await pending;
         }
       },

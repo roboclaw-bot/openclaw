@@ -1,36 +1,50 @@
 import { isDeepStrictEqual } from "node:util";
+import { AUTH_STORE_VERSION } from "../agents/auth-profiles/constants.js";
 import {
   getRuntimeAuthProfileStoreCredentialMutationToken,
   type RuntimeAuthProfileStoreMutationOwner,
   type RuntimeAuthProfileStoreMutationToken,
 } from "../agents/auth-profiles/mutation-lineage.js";
+import { buildPersistedAuthProfileSecretsStore } from "../agents/auth-profiles/persisted.js";
 import { getRuntimeAuthProfileStoreCredentialsRevision } from "../agents/auth-profiles/runtime-snapshots.js";
 import {
   withSetupCredentialAccess,
   type SetupRuntimeCredential,
 } from "../agents/auth-profiles/setup-access.js";
 import {
-  loadAuthProfileStoreWithoutExternalProfiles,
-  saveAuthProfileStoreIfPersistenceSnapshotMatches,
+  loadAuthProfileStoreWithoutExternalProfilesAsync,
+  resolvePersistedAuthProfileOwnerAgentDirAsync,
 } from "../agents/auth-profiles/store-runtime.js";
-import {
-  captureAuthProfileStorePersistenceSnapshot,
-  resolvePersistedAuthProfileOwnerAgentDir,
-  restoreAuthProfileStorePersistenceSnapshot,
-} from "../agents/auth-profiles/store.js";
-import type { AuthProfileCredential } from "../agents/auth-profiles/types.js";
-import { coerceSecretRef } from "../config/types.secrets.js";
+import { publishAuthProfileStoreUpdate } from "../agents/auth-profiles/store-update-publication.js";
+import { runAuthProfileStoreUpdate } from "../agents/auth-profiles/store-update.js";
+import { getScopedAuthProfileEnv } from "../agents/auth-profiles/store.js";
+import type {
+  AuthProfileCredential,
+  PreparedAuthProfileStoreOwner,
+} from "../agents/auth-profiles/types.js";
+import { recordSetupKeyCheck } from "../agents/auth-profiles/usage.js";
+import { isRejectedApiKeyMessage } from "../agents/failover/message-patterns.js";
+import { parseSecretRef } from "../config/types.secrets.js";
 import { isMissingSecretRefResolutionError } from "../secrets/resolve-errors.js";
+import { renderClassifiedAssistantRequestFailureCopy } from "../shared/provider-run-failure-presentation.js";
 import {
+  parseInferenceRef,
   SetupInferenceOwnerDriftError,
   throwIfSetupInferenceCancelled,
   type ActivateSetupInferenceResult,
   type StageContext,
   type StagedCandidate,
 } from "./setup-inference-core.js";
-export type SetupCredentialActivationReceipt = { rollback: () => void; assertCurrent: () => void };
 
-/** Prepares one selected account without publishing a candidate runtime. */
+const rejectedKeyMessages = ["api_key_rejected", "api_key_expired"].map((code) =>
+  renderClassifiedAssistantRequestFailureCopy({ code }),
+);
+
+export type SetupCredentialActivationReceipt = {
+  rollback: () => Promise<void>;
+  assertCurrent: () => void;
+};
+
 export async function withPreparedSetupCredentialAccess(
   ctx: StageContext,
   staged: StagedCandidate,
@@ -44,30 +58,51 @@ export async function withPreparedSetupCredentialAccess(
   const access = { profileId, agentDir: ctx.agentDir, signal: params.signal };
   return await withSetupCredentialAccess(access, async () => {
     const credentialsRevision = getRuntimeAuthProfileStoreCredentialsRevision();
-    const store = loadAuthProfileStoreWithoutExternalProfiles(ctx.agentDir);
+    const store = await loadAuthProfileStoreWithoutExternalProfilesAsync(ctx.agentDir);
     const credential = store.profiles[profileId];
+    const check = async (runtimeCredential?: SetupRuntimeCredential) => {
+      const result = await verify(runtimeCredential);
+      if (result.ok || credential?.type !== "api_key") {
+        return result;
+      }
+      const rejected =
+        rejectedKeyMessages.some((message) => message && result.error.includes(message)) ||
+        (result.status === "auth" &&
+          isRejectedApiKeyMessage(
+            result.error.replace(/\b(?:x-api-key|api key you provided)\b/gi, "API key"),
+          ));
+      if (rejected) {
+        await recordSetupKeyCheck({
+          store,
+          profileId,
+          agentDir: ctx.agentDir,
+          config: staged.config,
+          model: parseInferenceRef(staged.modelRef),
+          rejected: true,
+        });
+      }
+      return result;
+    };
     const refInput =
       credential?.type === "api_key"
         ? (credential.keyRef ?? credential.key)
         : credential?.type === "token"
           ? (credential.tokenRef ?? credential.token)
           : undefined;
-    const ref = coerceSecretRef(refInput, staged.config.secrets?.defaults);
+    const ref = parseSecretRef(refInput, staged.config.secrets?.defaults);
     if (!credential || !ref) {
-      return await verify();
+      return await check();
     }
-    // Prepare the selected account with the existing secrets owner, but do not
-    // publish a candidate config or replace the live Gateway's auth snapshot.
     const source = structuredClone(credential);
     const { prepareSecretsRuntimeSnapshot } = await import("../secrets/runtime.js");
-    const assertOriginalGeneration = () => {
-      if (credentialsRevision !== getRuntimeAuthProfileStoreCredentialsRevision()) {
+    const assertOriginalGeneration = (revision: number) => {
+      if (credentialsRevision !== revision) {
         throw new SetupInferenceOwnerDriftError(
           "The saved credential changed during preparation. Retry this sign-in in Model Setup.",
         );
       }
     };
-    assertOriginalGeneration();
+    assertOriginalGeneration(getRuntimeAuthProfileStoreCredentialsRevision());
     let prepared: Awaited<ReturnType<typeof prepareSecretsRuntimeSnapshot>>;
     try {
       prepared = await prepareSecretsRuntimeSnapshot({
@@ -81,7 +116,7 @@ export async function withPreparedSetupCredentialAccess(
         throw error;
       }
       throwIfSetupInferenceCancelled(params);
-      assertOriginalGeneration();
+      assertOriginalGeneration(getRuntimeAuthProfileStoreCredentialsRevision());
       return failure({
         ok: false,
         status: "unknown",
@@ -90,12 +125,8 @@ export async function withPreparedSetupCredentialAccess(
       });
     }
     throwIfSetupInferenceCancelled(params);
-    assertOriginalGeneration();
-    if (prepared.authStoreCredentialsRevision !== credentialsRevision) {
-      throw new SetupInferenceOwnerDriftError(
-        "The saved credential changed during preparation. Retry this sign-in in Model Setup.",
-      );
-    }
+    assertOriginalGeneration(getRuntimeAuthProfileStoreCredentialsRevision());
+    assertOriginalGeneration(prepared.authStoreCredentialsRevision);
     const materialized = prepared.authStores[0]?.store.profiles[profileId];
     if (!materialized) {
       return failure({
@@ -106,7 +137,7 @@ export async function withPreparedSetupCredentialAccess(
     }
     const runtimeCredential = { source, materialized, credentialsRevision };
     return await withSetupCredentialAccess({ ...access, runtimeCredential }, () =>
-      verify(runtimeCredential),
+      check(runtimeCredential),
     );
   });
 }
@@ -121,68 +152,104 @@ export async function activateSavedSetupCredential(params: {
   if (!params.credential.setup) {
     return undefined;
   }
+  const original = buildPersistedAuthProfileSecretsStore({
+    version: AUTH_STORE_VERSION,
+    profiles: { [params.profileId]: structuredClone(params.credential) },
+  }).profiles[params.profileId];
+  if (!original) {
+    throw new Error("The saved sign-in cannot be activated through a shared auth profile.");
+  }
+  const activated = structuredClone(original);
+  delete activated.setup;
   const agentDir = params.stateDir
     ? params.agentDir
-    : resolvePersistedAuthProfileOwnerAgentDir(params);
-  const before = captureAuthProfileStorePersistenceSnapshot(agentDir, {
-    stateDir: params.stateDir,
-  });
-  const store = structuredClone(loadAuthProfileStoreWithoutExternalProfiles(agentDir));
-  const current = store.profiles[params.profileId];
-  if (!current || !isDeepStrictEqual(current, params.credential)) {
-    throw new Error("The saved sign-in changed before activation. Test it again in Model Setup.");
-  }
-  delete current.setup;
-  params.beforeWrite?.();
-  const committed = saveAuthProfileStoreIfPersistenceSnapshotMatches({
-    store,
-    snapshot: before,
-    agentDir,
-    stateDir: params.stateDir,
-  });
-  const credentialOwner: RuntimeAuthProfileStoreMutationOwner = {
-    kind: "resolved",
-    databasePath: committed.owned.owner.databasePath,
-    sharedDatabasePath: committed.owned.owner.sharedDatabasePath,
-  };
-  let mutationToken: RuntimeAuthProfileStoreMutationToken;
-  const rollback = () => {
-    restoreAuthProfileStorePersistenceSnapshot(before, committed.owned, agentDir, {
-      stateDir: params.stateDir,
+    : await resolvePersistedAuthProfileOwnerAgentDirAsync(params);
+  let owner: PreparedAuthProfileStoreOwner | undefined;
+  const replaceCredential = async (
+    expected: AuthProfileCredential,
+    next: AuthProfileCredential,
+    rollback = false,
+  ) => {
+    await runAuthProfileStoreUpdate({
+      agentDir,
+      envOnly: false,
+      options: owner
+        ? { env: owner.env }
+        : {
+            stateDir: params.stateDir,
+            env: params.stateDir ? undefined : getScopedAuthProfileEnv(),
+          },
+      assertCurrent: rollback ? undefined : params.beforeWrite,
+      update(prepared, currentOwner) {
+        if (
+          (owner &&
+            (currentOwner.databasePath !== owner.databasePath ||
+              currentOwner.sharedDatabasePath !== owner.sharedDatabasePath)) ||
+          !isDeepStrictEqual(prepared.store.profiles[params.profileId], expected)
+        ) {
+          throw new SetupInferenceOwnerDriftError(
+            rollback
+              ? "A newer credential update superseded this activation. Review Model Setup."
+              : "The saved sign-in changed before activation. Test it again in Model Setup.",
+          );
+        }
+        prepared.store.profiles[params.profileId] = structuredClone(next);
+        if (!rollback) {
+          delete prepared.store.usageStats?.[params.profileId]?.signInRejected;
+        }
+        return {
+          save: true,
+          store: prepared.store,
+          externalProfiles: [],
+          options: { filterExternalAuthProfiles: false, syncExternalCli: false },
+        };
+      },
+      async publish(committed, currentOwner, assertCurrent, nativeCommits, committedIsCurrent) {
+        if (!committed) {
+          throw new Error("The saved sign-in update did not commit. Retry it in Model Setup.");
+        }
+        owner = currentOwner;
+        await publishAuthProfileStoreUpdate(
+          currentOwner,
+          committed,
+          assertCurrent,
+          nativeCommits,
+          committedIsCurrent,
+        );
+      },
     });
-    if (
-      !isDeepStrictEqual(
-        loadAuthProfileStoreWithoutExternalProfiles(agentDir).profiles[params.profileId],
-        params.credential,
-      )
-    ) {
-      throw new SetupInferenceOwnerDriftError(
-        "A newer credential update superseded this activation. Review Model Setup.",
-      );
+  };
+  const readMutationToken = () => {
+    if (!owner) {
+      throw new Error("The saved sign-in update has no committed owner.");
     }
-    mutationToken = getRuntimeAuthProfileStoreCredentialMutationToken(agentDir, params.profileId, {
+    const credentialOwner: RuntimeAuthProfileStoreMutationOwner = {
+      kind: "resolved",
+      databasePath: owner.databasePath,
+      sharedDatabasePath: owner.sharedDatabasePath,
+    };
+    return getRuntimeAuthProfileStoreCredentialMutationToken(agentDir, params.profileId, {
       owner: credentialOwner,
     });
   };
+  let mutationToken: RuntimeAuthProfileStoreMutationToken;
+  const rollback = async () => {
+    await replaceCredential(activated, original, true);
+    mutationToken = readMutationToken();
+  };
   try {
-    if (!committed.publishRuntimeSnapshots()) {
-      throw new Error("The saved sign-in could not be published. Retry it in Model Setup.");
-    }
+    await replaceCredential(original, activated);
   } catch (error) {
-    rollback();
+    if (owner) {
+      await rollback();
+    }
     throw error;
   }
-  mutationToken = getRuntimeAuthProfileStoreCredentialMutationToken(agentDir, params.profileId, {
-    owner: credentialOwner,
-  });
+  mutationToken = readMutationToken();
   return {
     rollback,
     assertCurrent: () => {
-      const currentToken = getRuntimeAuthProfileStoreCredentialMutationToken(
-        agentDir,
-        params.profileId,
-        { owner: credentialOwner },
-      );
+      const currentToken = readMutationToken();
       if (
         !mutationToken.known ||
         !currentToken.known ||

@@ -1,16 +1,14 @@
-// Creates isolated OpenClaw state directories for integration-style tests.
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import {
-  closeAuthProfileReadPool,
-  resolveAuthProfileDatabasePath,
-} from "../agents/auth-profiles/sqlite.js";
+import { hasUnjoinedWork } from "../../scripts/lib/managed-child-process.mts";
+import { resolveAuthProfileDatabasePath } from "../agents/auth-profiles/sqlite.js";
 import type { AuthProfileStore } from "../agents/auth-profiles/types.js";
 import * as configRuntime from "../config/runtime-snapshot.js";
 import { GATEWAY_STARTUP_MUTATED_ENV_KEYS } from "../gateway/test-helpers.env.js";
+import { acquireStateDatabaseSchemaLease } from "../infra/gateway-state-owner.js";
 import { AsyncWorkScope } from "../shared/async-work-scope.js";
-import { captureEnv } from "./env.js";
+import { resolveOpenClawStateSqlitePath } from "../state/openclaw-state-db.paths.js";
+import { captureEnv, resolveTestTempRoot, withEnv } from "./env.js";
 import { cleanupSessionStateForTest } from "./session-state-cleanup.js";
 
 type ConfigRuntimeResettable = typeof configRuntime & {
@@ -34,6 +32,7 @@ type OpenClawTestStateOptions = {
   scenario?: OpenClawTestStateScenario;
   agentEnv?: "clear" | "main";
   applyEnv?: boolean;
+  prepareProfileCatalog?: boolean;
   env?: Record<string, string | undefined>;
   verifyCleanup?: (cleanup: () => Promise<void>) => Promise<void>;
   gateway?: {
@@ -75,6 +74,8 @@ const ENV_KEYS = [
   "OPENCLAW_CONFIG_PATH",
   "OPENCLAW_AGENT_DIR",
   "OPENCLAW_SERVICE_REPAIR_POLICY",
+  "OPENCLAW_DISABLE_BUNDLED_PLUGINS",
+  "OPENCLAW_BUNDLED_PLUGINS_DIR",
 ] as const;
 
 function resetConfigRuntimeStateForTest(): void {
@@ -265,7 +266,8 @@ function createSpawnEnv(envVars: Record<string, string | undefined>): NodeJS.Pro
 }
 
 async function writeJsonFile(filePath: string, value: unknown): Promise<string> {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  await fs.chmod(path.dirname(filePath), 0o700);
   await fs.writeFile(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
   return filePath;
 }
@@ -277,7 +279,7 @@ export async function createOpenClawTestState(
   const prefix = options.prefix ?? `${DEFAULT_PREFIX}${label}-`;
   const layout = options.layout ?? "home";
   const config = scenarioConfig(options);
-  let root = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  let root = await fs.mkdtemp(path.join(resolveTestTempRoot(), prefix));
   const removeRoot = () =>
     fs.rm(root, {
       recursive: true,
@@ -287,8 +289,6 @@ export async function createOpenClawTestState(
     });
   let rollbackEnv: (() => void) | undefined;
   try {
-    // Keep the allocated path for rollback if canonicalization fails. macOS tmpdir
-    // sits behind /var -> /private/var; successful fixtures expose canonical paths.
     root = await fs.realpath(root);
     const paths = resolveLayout(root, layout);
 
@@ -309,6 +309,7 @@ export async function createOpenClawTestState(
     let envApplied = false;
     let releasePromise: Promise<void> | undefined;
     let cleanupPromise: Promise<void> | undefined;
+    let releaseProfileCatalog: (() => void) | undefined;
     const restoreAppliedEnv = () => {
       if (envApplied) {
         for (const snapshot of snapshots) {
@@ -336,16 +337,36 @@ export async function createOpenClawTestState(
         writeJsonFile(path.join(paths.stateDir, relativePath), value),
       writeText: async (relativePath, value) => {
         const filePath = path.join(paths.stateDir, relativePath);
-        await fs.mkdir(path.dirname(filePath), { recursive: true });
+        await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+        await fs.chmod(path.dirname(filePath), 0o700);
         await fs.writeFile(filePath, value, "utf8");
         return filePath;
       },
       writeAuthProfiles: async (store, agentId = "main") => {
         const targetAgentDir = agentDir(agentId);
-        const { saveAuthProfileStore } = await import("../agents/auth-profiles/store-runtime.js");
-        saveAuthProfileStore(store as AuthProfileStore, targetAgentDir, {
-          filterExternalAuthProfiles: false,
-          syncExternalCli: false,
+        const [{ createAuthProfileStoreRuntime }, { createExternalAuthRuntime }] =
+          await Promise.all([
+            import("../agents/auth-profiles/store.js"),
+            import("../agents/auth-profiles/external-auth.js"),
+          ]);
+        const { saveAuthProfileStore } = createAuthProfileStoreRuntime(
+          createExternalAuthRuntime(
+            () => [],
+            async (_params, run) => run(),
+          ),
+        );
+        withEnv(env, () => {
+          const lease = acquireStateDatabaseSchemaLease(resolveOpenClawStateSqlitePath(env));
+          try {
+            lease.run(() =>
+              saveAuthProfileStore(store as AuthProfileStore, targetAgentDir, {
+                filterExternalAuthProfiles: false,
+                syncExternalCli: false,
+              }),
+            );
+          } finally {
+            lease.release();
+          }
         });
         return resolveAuthProfileDatabasePath(targetAgentDir);
       },
@@ -354,7 +375,6 @@ export async function createOpenClawTestState(
           throw new Error("Cannot apply a released OpenClaw test state");
         }
         resetConfigRuntimeStateForTest();
-        // envVars is mutable; capture late keys before their first application.
         const newKeys = Object.keys(envVars).filter((key) => !capturedEnvKeys.has(key));
         if (newKeys.length > 0) {
           snapshots.push(captureEnv(newKeys));
@@ -362,10 +382,8 @@ export async function createOpenClawTestState(
             capturedEnvKeys.add(key);
           }
         }
-        // A later write can throw after earlier keys changed; restoration still owns them.
         envApplied = true;
         for (const [key, value] of Object.entries(envVars)) {
-          // Test fixtures apply a fixed OpenClaw env set, not plugin-provided host env.
           if (value === undefined) {
             Reflect.deleteProperty(process.env, key);
           } else {
@@ -373,12 +391,10 @@ export async function createOpenClawTestState(
           }
         }
       },
-      // The caller stops external producers first. Retain the original release,
-      // including failure, so no concurrent caller can restore selectors early.
       restoreEnv: () =>
         (releasePromise ??= Promise.resolve().then(async () => {
-          await cleanupSessionStateForTest({ stateDir: paths.stateDir });
-          closeAuthProfileReadPool({ kind: "root", rootPath: paths.stateDir });
+          releaseProfileCatalog?.();
+          await cleanupSessionStateForTest({ stateDir: paths.stateDir, rootPath: root });
           restoreAppliedEnv();
         })),
       cleanup: () =>
@@ -389,10 +405,13 @@ export async function createOpenClawTestState(
     };
     rollbackEnv = restoreAppliedEnv;
 
-    await fs.mkdir(paths.stateDir, { recursive: true });
-    await fs.mkdir(paths.workspaceDir, { recursive: true });
-    if (layout !== "state-only") {
-      await fs.mkdir(paths.home, { recursive: true });
+    for (const dir of [
+      paths.stateDir,
+      paths.workspaceDir,
+      ...(layout === "state-only" ? [] : [paths.home]),
+    ]) {
+      await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+      await fs.chmod(dir, 0o700);
     }
     if (config !== undefined) {
       await writeJsonFile(paths.configPath, config);
@@ -402,10 +421,19 @@ export async function createOpenClawTestState(
       state.applyEnv();
     }
 
+    if (options.prepareProfileCatalog) {
+      try {
+        const { prepareUserProfileCatalogForTest } = await import("./user-profile-catalog.js");
+        const catalog = await prepareUserProfileCatalogForTest({ env });
+        releaseProfileCatalog = catalog.release;
+      } catch (error) {
+        await state.cleanup();
+        throw error;
+      }
+    }
+
     return state;
   } catch (error) {
-    // Acquisition has no session/auth work to drain or close. Only undo this fixture.
-    // Restore selectors synchronously before the verifier can yield.
     const rollback = (async () => {
       rollbackEnv?.();
       await removeRoot();
@@ -424,11 +452,24 @@ export async function withOpenClawTestState<T>(
   fn: (state: OpenClawTestState) => Promise<T>,
 ): Promise<T> {
   const state = await createOpenClawTestState(options);
-  const work = new AsyncWorkScope();
-  try {
-    return await work.track(() => fn(state));
-  } finally {
-    await work.drain();
-    await state.cleanup();
+  const failures = new Set<unknown>();
+  const work = new AsyncWorkScope(failures);
+  const [outcome] = await Promise.allSettled([work.track(() => fn(state))]);
+  await work.drain();
+  if ([...failures].some(hasUnjoinedWork)) {
+    try {
+      await state.restoreEnv();
+    } catch (error) {
+      failures.add(error);
+    }
+    const retained = [...failures];
+    throw retained.length === 1
+      ? retained[0]
+      : new AggregateError(retained, `Fixture cleanup unverified; retained ${state.root}`);
   }
+  await state.cleanup();
+  if (outcome.status === "rejected") {
+    throw outcome.reason;
+  }
+  return outcome.value;
 }

@@ -1,4 +1,3 @@
-// Telegram startup evidence launches the real Gateway product path through getMe.
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -233,8 +232,6 @@ export async function runTelegramBotTokenRuntime(
             },
           },
         },
-        // The isolated Gateway inherits VITEST, where bundled plugins are not
-        // implicitly enabled. Activate the product plugin this proof exercises.
         plugins: {
           allow: ["telegram"],
           entries: { telegram: { enabled: true } },
@@ -244,7 +241,7 @@ export async function runTelegramBotTokenRuntime(
         OPENCLAW_SKIP_CHANNELS: undefined,
         OPENCLAW_SKIP_PROVIDERS: undefined,
         OPENCLAW_TEST_MINIMAL_GATEWAY: undefined,
-        TELEGRAM_BOT_TOKEN: "qa-invalid-precedence-decoy",
+        TELEGRAM_BOT_TOKEN: undefined,
       },
       startTimeoutMs: options.startupTimeoutMs,
     });
@@ -289,10 +286,7 @@ export async function runTelegramBotTokenRuntime(
 }
 
 export const testing = {
-  parseOptions,
-  parseTelegramCredentialPayload,
   resolveLeasedToken,
-  sanitizeRuntimeLogs,
   waitForProductStartup,
 };
 

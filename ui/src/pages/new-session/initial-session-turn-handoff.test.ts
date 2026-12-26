@@ -1,70 +1,133 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createDraftFixture } from "./draft-submission-flow.test-support.ts";
+import { createDraftFixture, resetSubmissionMocks } from "./draft-submission-flow.test-support.ts";
 import { completeInitialSessionTurn } from "./initial-session-turn-handoff.ts";
 import { InstantThreadHandoff } from "./instant-thread-handoff.ts";
+import { createNewSessionRouteData } from "./location.test-support.ts";
 import * as rejected from "./rejected-initial-turn.ts";
 import { StartedSessionNavigation } from "./started-session-navigation.ts";
 
-afterEach(() => {
-  vi.restoreAllMocks();
-  localStorage.clear();
-  sessionStorage.clear();
-});
+afterEach(resetSubmissionMocks);
 
-describe.each(["started", "rejected"] as const)("%s first-turn publication", (status) => {
-  it.each(["scope", "request", "unchanged"] as const)(
-    "rechecks %s authority at the readiness publication boundary",
-    async (change) => {
-      const { context } = createDraftFixture();
-      Object.defineProperties(context, {
-        router: {
-          value: {
-            getState: () => ({ location: undefined }),
-            subscribe: () => () => {},
-            navigate: () => Promise.resolve(),
-          },
+function preview(key: string, ready = Promise.resolve()) {
+  const { context } = createDraftFixture();
+  const client = context.gateway.snapshot.client;
+  if (!client) {
+    throw new Error("fixture requires authenticated client");
+  }
+  const navigatePreview = vi.fn(() => ready);
+  Object.defineProperty(context, "router", {
+    value: {
+      getState: () => ({ location: undefined }),
+      subscribe: () => () => {},
+      navigate: navigatePreview,
+    },
+  });
+  const instant = new InstantThreadHandoff(
+    context,
+    key,
+    "main",
+    {
+      data: createNewSessionRouteData(),
+      page: document.createElement("div"),
+      release: vi.fn(),
+      synchronizeGateway: vi.fn(),
+    },
+    null,
+  );
+  const navigation = new StartedSessionNavigation();
+  const navigate = vi.spyOn(navigation, "navigate").mockResolvedValue();
+  const options = {
+    context,
+    client,
+    agentId: "main",
+    instant,
+    navigation,
+    isCurrent: () => true,
+    clearDraft: vi.fn(async () => {}),
+    completeInBackground: () => false,
+    finishNavigation: vi.fn(),
+  };
+  return { key, options, navigate, navigatePreview };
+}
+
+describe("first-turn publication", () => {
+  it("preserves widget-prompt provenance on a rejected initial turn retained for retry", async () => {
+    const { key, options } = preview("agent:main:widget-rejected-turn");
+    try {
+      let widgetPromptAtCall: boolean | undefined;
+      const retainRejected = vi
+        .spyOn(rejected, "retainRejectedInitialTurn")
+        .mockImplementation(({ widgetPrompt }) => {
+          widgetPromptAtCall = widgetPrompt;
+          return false;
+        });
+      await completeInitialSessionTurn({
+        ...options,
+        result: {
+          key,
+          initialRun: { status: "rejected", error: "model unavailable" },
+        },
+        turn: {
+          text: "Summarize the weekly report",
+          attachments: [],
+          createdAt: 1,
+          widgetPrompt: true,
         },
       });
-      Object.defineProperty(context.gateway, "subscribe", { value: () => () => {} });
-      const key = "agent:main:dashboard:incognito-private";
-      const instant = new InstantThreadHandoff(
-        context,
-        key,
-        "main",
-        {
-          data: {
-            agentId: "main",
-            requestedAgentId: "main",
-            catalogId: "",
-            model: "",
-            catalogLabel: "",
-            startTerminal: false,
-          },
-          page: document.createElement("div"),
-          release: vi.fn(),
-          synchronizeGateway: vi.fn(),
-        },
-        null,
-      );
+      expect(retainRejected).toHaveBeenCalledOnce();
+      expect(widgetPromptAtCall).toBe(true);
+      expect(retainRejected.mock.calls[0]?.[0]).toMatchObject({
+        widgetPrompt: true,
+        message: "Summarize the weekly report",
+      });
+    } finally {
+      options.instant.dispose();
+    }
+  });
+  it("retires an accepted draft before a slow preview route is ready", async () => {
+    const ready = Promise.withResolvers<void>();
+    const { key, options, navigatePreview } = preview(
+      "agent:main:accepted-before-preview",
+      ready.promise,
+    );
+    const { context, client, clearDraft, instant } = options;
+    const completion = completeInitialSessionTurn({
+      ...options,
+      result: { key, initialRun: { status: "started", runId: "accepted-run" } },
+      turn: { text: "Accepted prompt", attachments: [], createdAt: 1 },
+    });
+    try {
+      expect(navigatePreview).toHaveBeenCalled();
+      expect(clearDraft).toHaveBeenCalledOnce();
+      expect(context.chatSubmissions.readInitial(key, client)).toBeNull();
+    } finally {
+      ready.resolve();
+      await completion;
+      instant.dispose();
+    }
+  });
+
+  it.each([
+    { status: "started", change: "scope" },
+    { status: "rejected", change: "request" },
+    { status: "started", change: "unchanged" },
+    { status: "rejected", change: "unchanged" },
+  ] as const)(
+    "rechecks $change authority before publishing a $status turn",
+    async ({ status, change }) => {
+      const { key, options, navigate } = preview("agent:main:dashboard:incognito-private");
+      const { context, client, clearDraft, instant } = options;
       try {
-        // Settle preview readiness, then invalidate ownership in the microtask
-        // between checking readiness and publishing the first-turn result.
         await instant.waitForReady();
         expect(instant.isCurrent()).toBe(true);
-        const client = context.gateway.snapshot.client;
         const auth = context.gateway.snapshot.hello?.auth;
-        if (!client || !auth) {
+        if (!auth) {
           throw new Error("fixture requires authenticated client");
         }
-        const clearDraft = vi.fn(async () => {});
         const retainRejected = vi.spyOn(rejected, "retainRejectedInitialTurn");
-        const navigation = new StartedSessionNavigation();
-        const navigate = vi.spyOn(navigation, "navigate").mockResolvedValue();
         let current = true;
         const completion = completeInitialSessionTurn({
-          context,
-          client,
-          agentId: "main",
+          ...options,
           result: {
             key,
             initialRun:
@@ -73,12 +136,7 @@ describe.each(["started", "rejected"] as const)("%s first-turn publication", (st
                 : { status, error: "synthetic denial" },
           },
           turn: { text: "private incognito first turn", attachments: [], createdAt: 1 },
-          instant,
-          navigation,
           isCurrent: () => current,
-          clearDraft,
-          completeInBackground: () => false,
-          finishNavigation: vi.fn(),
         });
         queueMicrotask(() => {
           if (change === "scope") {
@@ -93,7 +151,7 @@ describe.each(["started", "rejected"] as const)("%s first-turn publication", (st
           expect(clearDraft).toHaveBeenCalledOnce();
           if (status === "started") {
             expect(
-              context.chatSubmissions.readInitial(key, client)?.message.content,
+              context.chatSubmissions.readInitial(key, client)?.message?.content,
             ).toContainEqual({
               type: "text",
               text: "private incognito first turn",
@@ -107,7 +165,7 @@ describe.each(["started", "rejected"] as const)("%s first-turn publication", (st
           expect(retainRejected).not.toHaveBeenCalled();
           expect(JSON.stringify(localStorage)).not.toContain("private incognito first turn");
           if (status === "started") {
-            expect(clearDraft).toHaveBeenCalledWith(true, false);
+            expect(clearDraft).toHaveBeenCalledWith(true, undefined);
           } else {
             expect(clearDraft).not.toHaveBeenCalled();
           }

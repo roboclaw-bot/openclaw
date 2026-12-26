@@ -1,24 +1,27 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { afterEach, expect, test, vi } from "vitest";
-import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
+import { createTempDirTracker } from "../../../test/helpers/temp-dir.js";
 import { managedWorktrees } from "../../agents/worktrees/service.js";
 import { loadSessionEntry } from "../../config/sessions/session-accessor.js";
-import { closeOpenClawStateDatabaseForTest } from "../../state/openclaw-state-db.js";
+import { closeStateDatabaseForTest } from "../../test-utils/database-cleanup.js";
 import { controlUiClient } from "../server.sessions.create.projects.test-support.js";
 import { testState } from "../test-helpers.js";
 import {
   directSessionReq,
   setupGatewaySessionsHandlerTestHarness,
 } from "../test/server-sessions.test-helpers.js";
+import { disposeSessionReadContexts } from "./sessions-read-cache.test-support.js";
 
-const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+const tempDirs = createTempDirTracker();
 const { createSessionStoreDir } = setupGatewaySessionsHandlerTestHarness();
 
-afterEach(() => {
+afterEach(async () => {
+  await disposeSessionReadContexts();
   vi.restoreAllMocks();
-  closeOpenClawStateDatabaseForTest();
+  await closeStateDatabaseForTest();
   testState.agentConfig = undefined;
+  tempDirs.cleanup();
 });
 
 test("sessions.create starts an owned empty workspace without reading the agent folder", async () => {
@@ -38,7 +41,7 @@ test("sessions.create starts an owned empty workspace without reading the agent 
   );
 
   expect(created.ok, JSON.stringify(created.error)).toBe(true);
-  const owned = managedWorktrees.findLiveByOwner("session", key);
+  const owned = await managedWorktrees.findLiveByOwner("session", key);
   expect(owned).toBeDefined();
   try {
     expect(loadSessionEntry({ agentId: "main", sessionKey: key, storePath })).toMatchObject({
@@ -53,7 +56,7 @@ test("sessions.create starts an owned empty workspace without reading the agent 
     const replay = await directSessionReq("sessions.create", params, controlUiClient);
 
     expect(replay.ok, JSON.stringify(replay.error)).toBe(true);
-    expect(managedWorktrees.findLiveByOwner("session", key)?.id).toBe(owned!.id);
+    expect((await managedWorktrees.findLiveByOwner("session", key))?.id).toBe(owned!.id);
     expect(await fs.readFile(path.join(owned!.path, "result.txt"), "utf8")).toBe("Keep this work.");
   } finally {
     if (owned) {

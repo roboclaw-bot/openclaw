@@ -1,10 +1,13 @@
 import { listAgentWorkspaceDirs } from "../agents/workspace-dirs.js";
 import { prepareBundledDiscoveryMode } from "../plugins/bundled-discovery-state.js";
+import { getCompatibleProcessGatewayPluginMetadataSnapshot } from "../plugins/current-plugin-metadata-snapshot.js";
 import { getGatewayPluginMetadataSnapshot } from "../plugins/current-plugin-metadata-state.js";
+import { adoptSharedPluginDiscovery } from "../plugins/discovery.js";
+import { hashStableJson } from "../plugins/installed-plugin-index-hash.js";
 import { loadInstalledPluginIndexInstallRecordsSync } from "../plugins/installed-plugin-index-record-reader.js";
 import {
-  preparePersistedInstalledPluginIndexCacheEntry,
   preparePluginMetadataMachineState,
+  preparePluginMetadataMachineStateAsync,
 } from "../plugins/installed-plugin-index-record-state.js";
 import {
   loadPluginManifestRegistryCore,
@@ -13,19 +16,22 @@ import {
 import {
   createPluginCache,
   getPluginCache,
-  retainPluginCache,
+  getPluginMetadataSnapshotCache,
   withPluginCache,
 } from "../plugins/plugin-cache.js";
-import { resolvePluginControlPlaneFingerprint } from "../plugins/plugin-control-plane-context.js";
 import {
-  finalizePluginMetadataSnapshot,
+  buildPluginMetadataSnapshot,
+  cachePluginMetadataSnapshot,
   projectPluginMetadataSnapshot,
-  rebasePluginMetadataSnapshotManifestRegistry,
+  readPluginMetadataSnapshotCache,
   resolvePluginMetadataSnapshot,
+  resolvePluginMetadataSnapshotInput,
   resolvePluginMetadataSnapshotCacheKey,
+  restorePluginMetadataSnapshot,
   type PluginMetadataSnapshot,
 } from "../plugins/plugin-metadata-snapshot.js";
 import { normalizePluginPolicyId } from "../plugins/plugin-policy-id.js";
+import { preparePluginRegistrySnapshotReader } from "../plugins/plugin-registry-snapshot.js";
 import { withSynchronousArtifactPreservingStateSnapshot } from "../state/openclaw-state-db-readonly.js";
 import { cloneEnvWithPlatformSemantics } from "./config-env-vars.js";
 import type { OpenClawConfig } from "./types.openclaw.js";
@@ -57,12 +63,9 @@ function mergeRegistries(registries: readonly PluginManifestRegistry[]): PluginM
     });
     return [];
   });
-  // Registry order carries origin precedence for channel schema ownership.
-  // Preserve first discovery order while deduplicating repeated workspace views.
   return { plugins, diagnostics };
 }
 
-/** Read complete installed ownership for maintenance, including older partial index caches. */
 export function discoverConfigWidePluginManifestRegistry(params: {
   config?: OpenClawConfig;
   env?: NodeJS.ProcessEnv;
@@ -93,9 +96,47 @@ type ResolveConfigWidePluginMetadataParams = {
   stateDir?: string;
   allowCurrent?: boolean;
   installRecords?: Record<string, PluginInstallRecord>;
+  resolved?: PluginMetadataSnapshot;
 };
 
-/** Prepare database facts asynchronously before the existing metadata derivation. */
+const configWideSnapshotInputs = new WeakMap<PluginMetadataSnapshot, string>();
+
+function resolveConfigWideSnapshotInput(
+  key: string,
+  params: ResolveConfigWidePluginMetadataParams,
+): string {
+  if (params.installRecords !== undefined) {
+    return key;
+  }
+  const records = loadInstalledPluginIndexInstallRecordsSync({
+    env: params.env ?? process.env,
+    ...(params.stateDir !== undefined ? { stateDir: params.stateDir } : {}),
+  });
+  return `${key}\0${hashStableJson(records)}`;
+}
+
+function resolveReusableGatewayPluginMetadataSnapshot(
+  params: ResolveConfigWidePluginMetadataParams,
+  allowSynchronousPolicyRead = true,
+): PluginMetadataSnapshot | undefined {
+  if (
+    params.allowCurrent === false ||
+    params.stateDir !== undefined ||
+    params.installRecords !== undefined
+  ) {
+    return undefined;
+  }
+  return (
+    getGatewayPluginMetadataSnapshot() ??
+    getCompatibleProcessGatewayPluginMetadataSnapshot({
+      config: params.config,
+      env: params.env,
+      allowWorkspaceScopedSnapshot: true,
+      allowSynchronousPolicyRead,
+    })
+  );
+}
+
 export async function resolveConfigWidePluginMetadataSnapshotAsync(
   params: ResolveConfigWidePluginMetadataParams,
 ): Promise<PluginMetadataSnapshot> {
@@ -105,43 +146,22 @@ export async function resolveConfigWidePluginMetadataSnapshotAsync(
       resolveConfigWidePluginMetadataSnapshotAsync(captured),
     );
   }
-  if (
-    captured.allowCurrent !== false &&
-    captured.stateDir === undefined &&
-    captured.installRecords === undefined
-  ) {
-    const current = getGatewayPluginMetadataSnapshot();
-    if (current) {
-      return current;
-    }
+  const current = resolveReusableGatewayPluginMetadataSnapshot(captured, false);
+  if (current) {
+    return current;
   }
   const cache = getPluginCache();
-  const release = retainPluginCache(cache);
-  try {
-    return await withPluginCache(cache, async () => {
-      // Policy determines the snapshot cache key before installed-index access.
-      const activateDiscovery = await prepareBundledDiscoveryMode(captured.env);
-      activateDiscovery();
-      const { key } = resolveConfigWideMetadataSelection(captured);
-      const existing = cache.metadata.snapshots.get(key);
-      if (existing) {
-        activateDiscovery();
-        return existing;
-      }
-      if (captured.installRecords === undefined) {
-        const installed = await preparePersistedInstalledPluginIndexCacheEntry({
-          env: captured.env,
-          stateDir: captured.stateDir,
-        });
-        installed.assertCurrent();
-      }
-      activateDiscovery();
-      // Parsing, recovery, trust checks and persisted/derived selection retain one owner.
-      return resolveConfigWidePluginMetadataSnapshot(captured);
-    });
-  } finally {
-    release();
-  }
+  return withPluginCache(cache, async () => {
+    const activateDiscovery =
+      captured.installRecords === undefined
+        ? await preparePluginMetadataMachineStateAsync({
+            env: captured.env,
+            stateDir: captured.stateDir,
+          })
+        : await prepareBundledDiscoveryMode(captured.env);
+    activateDiscovery();
+    return resolveConfigWidePluginMetadataSnapshot(captured);
+  });
 }
 
 function resolveConfigWideMetadataSelection(params: ResolveConfigWidePluginMetadataParams) {
@@ -166,37 +186,39 @@ export function resolveConfigWidePluginMetadataSnapshot(
       resolveConfigWidePluginMetadataSnapshot(params),
     );
   }
-  if (
-    params.allowCurrent !== false &&
-    params.stateDir === undefined &&
-    params.installRecords === undefined
-  ) {
-    const gatewaySnapshot = getGatewayPluginMetadataSnapshot();
-    if (gatewaySnapshot) {
-      return gatewaySnapshot;
-    }
+  const gatewaySnapshot = resolveReusableGatewayPluginMetadataSnapshot(params);
+  if (gatewaySnapshot) {
+    return gatewaySnapshot;
   }
-  return withSynchronousArtifactPreservingStateSnapshot(() =>
-    resolveConfigWidePluginMetadataSnapshotInScope(params),
-  );
+  return withSynchronousArtifactPreservingStateSnapshot(() => {
+    if (params.installRecords === undefined) {
+      preparePluginMetadataMachineState({
+        env: params.env ?? process.env,
+        stateDir: params.stateDir,
+      });
+    }
+    const { key, workspaceDirs } = resolveConfigWideMetadataSelection(params);
+    const cached = readPluginMetadataSnapshotCache(key);
+    if (cached) {
+      return cached;
+    }
+    const input = resolveConfigWideSnapshotInput(key, params);
+    const snapshot =
+      params.resolved && configWideSnapshotInputs.get(params.resolved) === input
+        ? adoptConfigWidePluginMetadataSnapshot(params.resolved, params)
+        : resolveConfigWidePluginMetadataSnapshotImpl(params, workspaceDirs);
+    configWideSnapshotInputs.set(snapshot, input);
+    cachePluginMetadataSnapshot(key, snapshot);
+    return snapshot;
+  });
 }
 
-function resolveConfigWidePluginMetadataSnapshotInScope(
+function adoptConfigWidePluginMetadataSnapshot(
+  resolved: PluginMetadataSnapshot,
   params: ResolveConfigWidePluginMetadataParams,
 ): PluginMetadataSnapshot {
-  const env = params.env ?? process.env;
-  if (params.installRecords === undefined) {
-    preparePluginMetadataMachineState({ env, stateDir: params.stateDir });
-  }
-  const { key, workspaceDirs } = resolveConfigWideMetadataSelection(params);
-  const cache = getPluginCache();
-  const cached = cache.metadata.snapshots.get(key);
-  if (cached) {
-    return cached;
-  }
-  const snapshot = resolveConfigWidePluginMetadataSnapshotImpl(params, workspaceDirs);
-  cache.metadata.snapshots.set(key, snapshot);
-  return snapshot;
+  adoptSharedPluginDiscovery(getPluginMetadataSnapshotCache(resolved));
+  return restorePluginMetadataSnapshot(buildPluginMetadataSnapshot(resolved, params));
 }
 
 function resolveConfigWidePluginMetadataSnapshotImpl(
@@ -204,27 +226,38 @@ function resolveConfigWidePluginMetadataSnapshotImpl(
   workspaceDirs: Array<string | undefined>,
 ): PluginMetadataSnapshot {
   const env = params.env ?? process.env;
-  const resolveSnapshot = (workspaceDir: string | undefined) =>
-    resolvePluginMetadataSnapshot({
-      config: params.config,
-      ...(workspaceDir ? { workspaceDir } : {}),
-      ...(params.stateDir ? { stateDir: params.stateDir } : {}),
-      env,
-      allowCurrent: params.allowCurrent,
-      ...(params.installRecords ? { installRecords: params.installRecords } : {}),
-      allowWorkspaceScopedCurrent: true,
-    });
-  const firstSnapshot = resolveSnapshot(workspaceDirs[0]);
-  const snapshots = [firstSnapshot, ...workspaceDirs.slice(1).map(resolveSnapshot)];
-  if (snapshots.length === 1) {
-    return firstSnapshot;
+  const workspaceParams = (workspaceDir: string | undefined) => ({
+    config: params.config,
+    ...(workspaceDir ? { workspaceDir } : {}),
+    ...(params.stateDir ? { stateDir: params.stateDir } : {}),
+    env,
+    allowCurrent: params.allowCurrent,
+    ...(params.installRecords ? { installRecords: params.installRecords } : {}),
+    allowWorkspaceScopedCurrent: true,
+  });
+  if (workspaceDirs.length === 1) {
+    return resolvePluginMetadataSnapshot(workspaceParams(workspaceDirs[0]));
   }
+  const registryReader = preparePluginRegistrySnapshotReader({
+    ...params,
+    ...(params.installRecords !== undefined ? { preferPersisted: false } : {}),
+  });
+  const firstSnapshot = resolvePluginMetadataSnapshotInput(
+    workspaceParams(workspaceDirs[0]),
+    registryReader,
+  );
+  const snapshots = [
+    firstSnapshot,
+    ...workspaceDirs
+      .slice(1)
+      .map((workspaceDir) =>
+        resolvePluginMetadataSnapshotInput(workspaceParams(workspaceDir), registryReader),
+      ),
+  ];
   const manifestRegistry = mergeRegistries(snapshots.map((snapshot) => snapshot.manifestRegistry));
   const selectedPlugins = new Map(
     manifestRegistry.plugins.map((plugin) => [normalizePluginPolicyId(plugin.id), plugin]),
   );
-  // Merge only the runtime inventory; registryIndex retains the original persistence scope.
-  // Later scopes must not lose secondary plugins or resurrect ambiguous owners.
   const indexPlugins = new Map(
     snapshots.flatMap((snapshot) =>
       snapshot.index.plugins.flatMap((record) => {
@@ -267,29 +300,24 @@ function resolveConfigWidePluginMetadataSnapshotImpl(
     : undefined;
   const sumMetric = (key: keyof PluginMetadataSnapshot["metrics"]) =>
     snapshots.reduce((total, snapshot) => total + snapshot.metrics[key], 0);
-  return finalizePluginMetadataSnapshot(
-    rebasePluginMetadataSnapshotManifestRegistry(
+  return restorePluginMetadataSnapshot(
+    buildPluginMetadataSnapshot(
       {
         ...firstSnapshot,
         index,
         discovery,
-        configFingerprint: resolvePluginControlPlaneFingerprint({
-          config: params.config,
-          env,
-          index,
-          workspaceDir: firstSnapshot.workspaceDir,
-        }),
+        manifestRegistry,
         registryDiagnostics: snapshots.flatMap((snapshot) => snapshot.registryDiagnostics),
         metrics: {
           registrySnapshotMs: sumMetric("registrySnapshotMs"),
           manifestRegistryMs: sumMetric("manifestRegistryMs"),
-          ownerMapsMs: sumMetric("ownerMapsMs"),
+          ownerMapsMs: 0,
           totalMs: sumMetric("totalMs"),
           indexPluginCount: index.plugins.length,
           manifestPluginCount: manifestRegistry.plugins.length,
         },
       },
-      manifestRegistry,
+      params,
     ),
   );
 }

@@ -8,8 +8,6 @@ const sessionProperties = {
 const inputProperties = {
   stdinWritable: Type.Boolean(),
   waitingForInput: Type.Boolean(),
-  idleMs: Type.Number(),
-  lastOutputAt: Type.Number(),
 };
 const exitProperties = {
   exitCode: Type.Optional(Type.Number()),
@@ -17,6 +15,7 @@ const exitProperties = {
   exitReason: Type.Optional(Type.String()),
   timedOut: Type.Optional(Type.Boolean()),
   noOutputTimedOut: Type.Optional(Type.Boolean()),
+  finalizationFailed: Type.Optional(Type.Literal(true)),
 };
 const terminalStatus = Type.Union([Type.Literal("completed"), Type.Literal("failed")]);
 const sessionListProperties = {
@@ -46,6 +45,7 @@ const ProcessListOutputSchema = Type.Union([
               ...sessionListProperties,
               status: Type.Literal("running"),
               pid: Type.Optional(Type.Number()),
+              followUp: Type.Optional(Type.String()),
               ...inputProperties,
             },
             closed,
@@ -65,22 +65,19 @@ const ProcessListOutputSchema = Type.Union([
     closed,
   ),
 ]);
+const pollProperties = { ...sessionProperties, output: Type.String(), aggregated: Type.String() };
 const ProcessPollOutputSchema = Type.Union([
   ProcessFailureSchema,
   Type.Object(
     {
       status: Type.Literal("running"),
-      ...sessionProperties,
+      ...pollProperties,
       ...inputProperties,
-      aggregated: Type.String(),
       retryInMs: Type.Optional(Type.Number()),
     },
     closed,
   ),
-  Type.Object(
-    { status: terminalStatus, ...sessionProperties, ...exitProperties, aggregated: Type.String() },
-    closed,
-  ),
+  Type.Object({ status: terminalStatus, ...pollProperties, ...exitProperties }, closed),
 ]);
 const logProperties = {
   ...sessionProperties,
@@ -95,7 +92,6 @@ const ProcessLogOutputSchema = Type.Union([
   Type.Object(
     {
       ...logProperties,
-      // An exited session still in the running registry retains input details.
       status: Type.Union([Type.Literal("running"), Type.Literal("completed")]),
       ...inputProperties,
     },
@@ -107,12 +103,29 @@ const ProcessInputOutputSchema = Type.Union([
   ProcessFailureSchema,
   Type.Object({ status: Type.Literal("running"), ...sessionProperties }, closed),
 ]);
+const ProcessControlCompletedSchema = Type.Object(
+  { status: Type.Literal("completed"), name: Type.Optional(Type.String()) },
+  closed,
+);
+const ProcessKillOutputSchema = Type.Union([
+  ProcessFailureSchema,
+  Type.Object({ status: terminalStatus, ...sessionProperties, ...exitProperties }, closed),
+  Type.Object(
+    {
+      status: Type.Literal("completed"),
+      ...sessionProperties,
+      cancellationRequested: Type.Literal(true),
+      terminationConfirmed: Type.Literal(false),
+      followUp: Type.Object({ action: Type.Literal("poll"), sessionId: Type.String() }, closed),
+    },
+    closed,
+  ),
+]);
 const ProcessControlOutputSchema = Type.Union([
   ProcessFailureSchema,
-  Type.Object({ status: Type.Literal("completed"), name: Type.Optional(Type.String()) }, closed),
+  ProcessControlCompletedSchema,
 ]);
 
-/** Structured process details, shared by eager and lazy tool construction. */
 export const ProcessToolOutputSchema = defineToolOutputSchema({
   inputProperty: "action",
   variants: {
@@ -123,8 +136,7 @@ export const ProcessToolOutputSchema = defineToolOutputSchema({
     "send-keys": ProcessInputOutputSchema,
     submit: ProcessInputOutputSchema,
     paste: ProcessInputOutputSchema,
-    kill: ProcessControlOutputSchema,
+    kill: ProcessKillOutputSchema,
     clear: ProcessControlOutputSchema,
-    remove: ProcessControlOutputSchema,
   },
 });

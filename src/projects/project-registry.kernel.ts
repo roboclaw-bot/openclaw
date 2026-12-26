@@ -1,4 +1,3 @@
-import type { DatabaseSync } from "node:sqlite";
 import type { Selectable } from "kysely";
 import { slugifyWorktreeTitle } from "../agents/worktrees/name.js";
 import {
@@ -6,27 +5,16 @@ import {
   executeSqliteQueryTakeFirstSync,
   getNodeSqliteKysely,
 } from "../infra/kysely-sync.js";
+import type { EngineConnection } from "../infra/sql-connection.js";
+import { tableExists } from "../state/openclaw-state-db-schema-helpers.js";
 import type { DB as OpenClawStateKyselyDatabase } from "../state/openclaw-state-db.generated.js";
-import { createOpenClawStateSchemaEnsurer } from "../state/openclaw-state-feature-schema.js";
-
-export type ProjectRegistryIdentity = {
-  id: string;
-  repoRoot: string;
-  originUrl?: string;
-  source: "workspace" | "registered" | "cloned";
-};
-
-export type ProjectRegistryRecord = ProjectRegistryIdentity & {
-  displayName: string;
-  agentId?: string;
-};
-
-export type ProjectRegistryInsert = {
-  displayName: string;
-  repoRoot: string;
-  originUrl?: string;
-  source: "registered" | "cloned";
-};
+import { createOpenClawStateSchemaEnsurer } from "../state/openclaw-state-feature-schema-ensure.js";
+import type { WorkerOperationHandlers } from "../state/worker-operation-registry.js";
+import type {
+  ProjectRegistryIdentity,
+  ProjectRegistryInsert,
+  ProjectRegistryRecord,
+} from "./project-registry.types.js";
 
 type ProjectsDatabase = Pick<OpenClawStateKyselyDatabase, "projects">;
 type ProjectRow = Selectable<ProjectsDatabase["projects"]>;
@@ -38,7 +26,7 @@ export const ensureProjectRegistrySchema = createOpenClawStateSchemaEnsurer({
   operationLabel: "projects.registry.schema.ensure",
 });
 
-export function rowToProject(row: ProjectRow): ProjectRegistryRecord {
+function rowToProject(row: ProjectRow): ProjectRegistryRecord {
   return {
     id: row.id,
     displayName: row.display_name,
@@ -49,21 +37,8 @@ export function rowToProject(row: ProjectRow): ProjectRegistryRecord {
   };
 }
 
-function allocateProjectId(base: string, existing: ReadonlySet<string>): string {
-  if (!existing.has(base)) {
-    return base;
-  }
-  for (let suffixNumber = 2; ; suffixNumber += 1) {
-    const suffix = `-${suffixNumber}`;
-    const candidate = `${base.slice(0, PROJECT_ID_MAX_LENGTH - suffix.length).replace(/-+$/u, "")}${suffix}`;
-    if (!existing.has(candidate)) {
-      return candidate;
-    }
-  }
-}
-
 export function insertProjectRegistryInDatabase(
-  database: DatabaseSync,
+  database: EngineConnection,
   input: ProjectRegistryInsert,
 ): ProjectRegistryRecord {
   const db = getNodeSqliteKysely<ProjectsDatabase>(database);
@@ -89,7 +64,11 @@ export function insertProjectRegistryInDatabase(
     ),
   );
   const baseId = slugifyWorktreeTitle(input.displayName) ?? "project";
-  const id = allocateProjectId(baseId, existing);
+  let id = baseId;
+  for (let suffixNumber = 2; existing.has(id); suffixNumber++) {
+    const suffix = `-${suffixNumber}`;
+    id = `${baseId.slice(0, PROJECT_ID_MAX_LENGTH - suffix.length).replace(/-+$/u, "")}${suffix}`;
+  }
   const now = Date.now();
   const row = {
     id,
@@ -104,35 +83,46 @@ export function insertProjectRegistryInDatabase(
   return rowToProject(row);
 }
 
-export function listProjectRegistryInDatabase(database: DatabaseSync): ProjectRegistryRecord[] {
-  const db = getNodeSqliteKysely<ProjectsDatabase>(database);
-  return executeSqliteQuerySync(database, db.selectFrom("projects").selectAll()).rows.map(
-    rowToProject,
-  );
-}
+export const projectRegistryReadOperations = {
+  "projects.list": (_input: undefined, database) => ({
+    type: "projects.list" as const,
+    projects: tableExists(database, "projects")
+      ? executeSqliteQuerySync(
+          database,
+          getNodeSqliteKysely<ProjectsDatabase>(database).selectFrom("projects").selectAll(),
+        ).rows.map(rowToProject)
+      : [],
+  }),
+} satisfies WorkerOperationHandlers<EngineConnection>;
 
-export function resolveRecordedProjectRootInDatabase(
-  database: DatabaseSync,
-  repoRoot: string,
-): string | undefined {
+export function resolveProjectRegistryInDatabase(
+  database: EngineConnection,
+  id: string,
+): ProjectRegistryRecord | undefined {
   const db = getNodeSqliteKysely<ProjectsDatabase>(database);
-  return executeSqliteQueryTakeFirstSync(
+  const row = executeSqliteQueryTakeFirstSync(
     database,
-    db.selectFrom("projects").select("repo_root").where("repo_root", "=", repoRoot),
-  )?.repo_root;
+    db.selectFrom("projects").selectAll().where("id", "=", id),
+  );
+  return row ? rowToProject(row) : undefined;
 }
 
-function matchesProjectRecord(row: ProjectRow, project: ProjectRegistryIdentity): boolean {
-  return (
-    row.id === project.id &&
-    row.repo_root === project.repoRoot &&
-    row.source === project.source &&
-    (row.origin_url ?? undefined) === project.originUrl
+export function resolveRecordedProjectByRootInDatabase(
+  database: EngineConnection,
+  repoRoot: string,
+  source?: ProjectRegistryInsert["source"],
+): ProjectRegistryRecord | undefined {
+  const db = getNodeSqliteKysely<ProjectsDatabase>(database);
+  const query = db.selectFrom("projects").selectAll().where("repo_root", "=", repoRoot).limit(1);
+  const row = executeSqliteQueryTakeFirstSync(
+    database,
+    source ? query.where("source", "=", source) : query,
   );
+  return row ? rowToProject(row) : undefined;
 }
 
 function readMatchingProjectRow(
-  database: DatabaseSync,
+  database: EngineConnection,
   project: ProjectRegistryIdentity,
 ): ProjectRow | undefined {
   const db = getNodeSqliteKysely<ProjectsDatabase>(database);
@@ -140,11 +130,17 @@ function readMatchingProjectRow(
     database,
     db.selectFrom("projects").selectAll().where("id", "=", project.id),
   );
-  return row && matchesProjectRecord(row, project) ? row : undefined;
+  return row &&
+    row.id === project.id &&
+    row.repo_root === project.repoRoot &&
+    row.source === project.source &&
+    (row.origin_url ?? undefined) === project.originUrl
+    ? row
+    : undefined;
 }
 
 export function resolveProjectCloneRefreshOwnerInDatabase(
-  database: DatabaseSync,
+  database: EngineConnection,
   project: ProjectRegistryIdentity,
 ): ProjectRegistryRecord | undefined {
   const current = readMatchingProjectRow(database, project);
@@ -152,7 +148,7 @@ export function resolveProjectCloneRefreshOwnerInDatabase(
 }
 
 export function removeProjectRegistryInDatabase(
-  database: DatabaseSync,
+  database: EngineConnection,
   project: ProjectRegistryIdentity,
 ): boolean {
   if (!readMatchingProjectRow(database, project)) {
@@ -163,4 +159,66 @@ export function removeProjectRegistryInDatabase(
     executeSqliteQuerySync(database, db.deleteFrom("projects").where("id", "=", project.id))
       .numAffectedRows === 1n
   );
+}
+
+export function renameProjectRegistryInDatabase(
+  database: EngineConnection,
+  project: ProjectRegistryIdentity & { displayName: string },
+): ProjectRegistryRecord | undefined {
+  const current = readMatchingProjectRow(database, project);
+  if (!current) {
+    return undefined;
+  }
+  const renamed = { ...current, display_name: project.displayName, updated_at_ms: Date.now() };
+  executeSqliteQuerySync(
+    database,
+    getNodeSqliteKysely<ProjectsDatabase>(database)
+      .updateTable("projects")
+      .set({ display_name: renamed.display_name, updated_at_ms: renamed.updated_at_ms })
+      .where("id", "=", project.id),
+  );
+  return rowToProject(renamed);
+}
+
+export function removeProjectCheckoutReferenceInDatabase(
+  database: EngineConnection,
+  project: Pick<ProjectRegistryIdentity, "id" | "repoRoot">,
+): "missing" | "changed" | "remaining" | "final" {
+  const db = getNodeSqliteKysely<ProjectsDatabase>(database);
+  const current = executeSqliteQueryTakeFirstSync(
+    database,
+    db.selectFrom("projects").selectAll().where("id", "=", project.id),
+  );
+  if (!current) {
+    return "missing";
+  }
+  if (current.source !== "cloned" || current.repo_root !== project.repoRoot) {
+    return "changed";
+  }
+  executeSqliteQuerySync(database, db.deleteFrom("projects").where("id", "=", project.id));
+  const sibling = executeSqliteQueryTakeFirstSync(
+    database,
+    db
+      .selectFrom("projects")
+      .selectAll()
+      .where("repo_root", "=", project.repoRoot)
+      .orderBy("id", "asc"),
+  );
+  if (!sibling) {
+    return "final";
+  }
+  if (sibling.source === "registered") {
+    executeSqliteQuerySync(
+      database,
+      db
+        .updateTable("projects")
+        .set({
+          source: "cloned",
+          origin_url: sibling.origin_url ?? current.origin_url,
+          updated_at_ms: Date.now(),
+        })
+        .where("id", "=", sibling.id),
+    );
+  }
+  return "remaining";
 }

@@ -1,16 +1,15 @@
-import type { SessionRefreshOptions } from "./session-capability.ts";
 import {
   sessionListAgentMatcher,
   sessionMutationRefreshOutcome,
   type SessionRefreshAttempt,
-  type SessionRefreshOutcome,
 } from "./session-list-query.ts";
-import type { SessionListRefreshHost } from "./session-managed-list-refresh.ts";
+import type { SessionListRefreshHost } from "./session-refresh-types.ts";
+import type { SessionRefreshOptions, SessionRefreshOutcome } from "./session-types.ts";
 
 type MutationRefreshOperations = {
   foreground: () => { agentId?: string; initial: boolean };
   replacementOptions: (agentId?: string | null) => SessionRefreshOptions;
-  invalidate: (agentId?: string | null) => void;
+  invalidate: (agentId?: string | null, immediate?: boolean) => void;
   refresh: (
     options: SessionRefreshOptions,
     isErrorCurrent?: () => boolean,
@@ -21,7 +20,6 @@ type MutationRefreshOperations = {
   ) => Promise<SessionRefreshOutcome>;
 };
 
-/** Reconcile mutation facts without taking ownership of the foreground query. */
 export function createSessionMutationRefresh(
   host: Pick<SessionListRefreshHost, "connection">,
   roster: MutationRefreshOperations,
@@ -29,12 +27,13 @@ export function createSessionMutationRefresh(
   return async (
     agentId?: string | null,
     isErrorCurrent?: () => boolean,
+    immediate = false,
   ): Promise<SessionRefreshOutcome> => {
     const scope = host.connection.capture();
     if (!scope) {
       return { status: "stale" };
     }
-    roster.invalidate(agentId);
+    roster.invalidate(agentId, immediate);
     const foreground = roster.foreground();
     if (sessionListAgentMatcher(agentId)(foreground.agentId)) {
       const options = roster.replacementOptions(foreground.initial ? agentId : undefined);

@@ -1,328 +1,730 @@
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
-import { pruneMapToMaxSize } from "openclaw/plugin-sdk/collection-runtime";
-import type { OpenClawConfig } from "openclaw/plugin-sdk/config-contracts";
-import { buildCodexAppServerConnectionFingerprint } from "./app-server/plugin-app-cache-key.js";
-import type { CodexThreadListParams } from "./app-server/protocol.js";
-import { normalizeLimit, readControlCursor } from "./session-catalog-parsing.js";
+import { embeddedAgentLog } from "openclaw/plugin-sdk/agent-harness-registration";
+import { coerceErrorMessage } from "openclaw/plugin-sdk/error-runtime";
+import { sanitizeTerminalText } from "openclaw/plugin-sdk/text-chunking";
+import type { CodexThread } from "./app-server/protocol.js";
+import { CodexCatalogResponseTooLargeError } from "./app-server/rpc-error.js";
+import {
+  findCodexAppServerSpawnError,
+  reportCodexCatalogSpawnFailure,
+  type CodexAppServerSpawnError,
+} from "./app-server/spawn-error.js";
+import { CodexCatalogAvailability } from "./session-catalog-availability.js";
+import { subscribeCodexCatalogEvents } from "./session-catalog-events.js";
+import type { CodexCatalogIndexOptions } from "./session-catalog-index-contract.js";
+import { readCodexCatalogCursor } from "./session-catalog-index-cursor.js";
+import { CodexCatalogIndexEvents } from "./session-catalog-index-events.js";
+import { CodexCatalogField } from "./session-catalog-index-field.js";
+import { reconcileCodexCatalogFiles } from "./session-catalog-index-files.js";
+import { applyCodexCatalogName } from "./session-catalog-index-names.js";
+import {
+  CodexCatalogOrdering,
+  retainCodexCatalogRow,
+  type CodexCatalogOrderKey,
+} from "./session-catalog-index-order.js";
+import { prepareCodexCatalogQuery } from "./session-catalog-index-query.js";
+import { CodexCatalogPreviews, type CodexCatalogIndexRow } from "./session-catalog-index-row.js";
+import {
+  codexCatalogMetadataPage,
+  CodexCatalogPersistence,
+} from "./session-catalog-index-state.js";
+import { CODEX_CATALOG_MAX_ROWS } from "./session-catalog-limits.js";
+import { withCodexCatalogListRequest } from "./session-catalog-list-request.js";
+import {
+  CodexCatalogNativePages,
+  readCodexCatalogHydrationPages,
+} from "./session-catalog-native-page.js";
+import { projectCodexCatalogNativeThread } from "./session-catalog-native-projection.js";
+import {
+  projectCodexCatalogPage,
+  CodexCatalogProjections,
+  CodexCatalogProjectionCapacityError,
+} from "./session-catalog-projection.js";
+import { CodexCatalogRolloutScanner } from "./session-catalog-rollout-scanner.js";
+import {
+  codexCatalogRolloutLogicalPath,
+  resolveCodexCatalogRolloutFingerprint,
+} from "./session-catalog-rollouts.js";
+import { CodexCatalogSettingsIndex } from "./session-catalog-settings.js";
+import { setCodexCatalogSource } from "./session-catalog-source.js";
+import { CodexCatalogStatusIndex } from "./session-catalog-status.js";
 import type {
-  CodexCatalogHome,
   CodexSessionCatalogPage,
   CodexSessionCatalogPageParams,
 } from "./session-catalog-types.js";
 
-const CODEX_CATALOG_NATIVE_PAGE_LIMIT = 64;
-export const CODEX_CATALOG_CACHE_TTL_MS = 32_000;
-export const CODEX_SESSION_CATALOG_LIST_CACHE_MAX_ENTRIES = 32;
-const MAX_NATIVE_PAGES_PER_REFRESH = 16;
-const HEAD_REFRESH_INTERVAL = 10;
+const SAFETY_INTERVAL_MS = 15 * 60_000;
 
-export type CodexCatalogIndexRow = {
-  threadId: string;
-  updatedAt: number | null;
-  recencyAt: number | null;
-  page: CodexSessionCatalogPage;
-};
-type NativePage = {
-  rows: CodexCatalogIndexRow[];
-  nextCursor?: string;
-  backwardsCursor?: string;
-};
-export type CodexCatalogIndexRead = (params: CodexThreadListParams) => Promise<NativePage>;
-type Head = {
-  native: NativePage;
-  page: CodexSessionCatalogPage;
-  refreshedAt: number;
-  probes: number;
-};
-type Query = {
-  rows: Map<string, CodexCatalogIndexRow>;
-  head?: Head;
-  stale?: boolean;
-  pending: Map<string, Promise<CodexSessionCatalogPage>>;
-};
-
-function catalogPage(native: NativePage): CodexSessionCatalogPage {
-  const managedThreads = native.rows.flatMap((row) => row.page.managedThreads ?? []);
-  return {
-    sessions: native.rows.flatMap((row) => row.page.sessions),
-    ...(managedThreads.length ? { managedThreads } : {}),
-    ...(native.nextCursor ? { nextCursor: native.nextCursor } : {}),
-    ...(native.backwardsCursor ? { backwardsCursor: native.backwardsCursor } : {}),
-  };
-}
-
-function unchanged(previous: CodexCatalogIndexRow | undefined, row: CodexCatalogIndexRow) {
-  // Names and runtime status can change without advancing the native timestamp.
-  return (
-    previous?.updatedAt === row.updatedAt &&
-    previous.recencyAt === row.recencyAt &&
-    isDeepStrictEqual(previous.page, row.page)
-  );
-}
-
-/** Lazily remembers native ordered pages; membership and continuation remain native-owned. */
 export class CodexCatalogIndex {
-  private readonly queries = new Map<string, Query>();
+  private readonly rows = new Map<string, CodexCatalogIndexRow>();
+  private readonly previews = new CodexCatalogPreviews();
+  private readonly availability = new CodexCatalogAvailability();
+  private readonly liveStatus = new CodexCatalogStatusIndex();
+  private readonly liveSettings = new CodexCatalogSettingsIndex();
+  private readonly nativePages = new CodexCatalogNativePages(this.liveSettings, this.liveStatus);
+  private readonly names = new CodexCatalogField<string | null>();
+  private initializing: Promise<void> | undefined;
+  private initialized = false;
+  private overflow = false;
+  private needsNativeRefresh = false;
+  private restored = false;
+  private restoring: Promise<void> | undefined;
+  private closed = false;
+  private reportedOverflow: CodexCatalogResponseTooLargeError | undefined;
+  private currencyTimer: ReturnType<typeof setInterval> | undefined;
+  private initialScan: ReturnType<typeof setTimeout> | undefined;
+  private hydration: NodeJS.Immediate | undefined;
+  private terminalFailure: CodexAppServerSpawnError | undefined;
+  private currencyWork: Promise<void> | undefined;
+  private safetyRefresh: Promise<void> | undefined;
+  private nativeDirty = false;
+  private nextNativeAt = 0;
+  private nextFilesAt = 0;
+  private readonly runBackground: NonNullable<CodexCatalogIndexOptions["runBackground"]>;
+  private readonly projections = new CodexCatalogProjections();
+  private readonly unsubscribe: () => void;
+  private reconciling: Promise<void> | undefined;
+  private reconcilingNative: Promise<void> | undefined;
+  private observedFiles = new Map<string, NonNullable<CodexCatalogIndexRow["fingerprint"]>>();
+  private readonly persistence: CodexCatalogPersistence;
+  private readonly obsoleteStoredKeys = new Set<string>();
+  private readonly ordering = new CodexCatalogOrdering();
+  private readonly events: CodexCatalogIndexEvents;
+  private readonly rolloutScanner: CodexCatalogRolloutScanner | undefined;
 
-  constructor(
-    private readonly now: () => number,
-    private readonly cwd: string | undefined,
-    private readonly onSettled: () => void,
-  ) {}
-
-  hasPendingWork(): boolean {
-    for (const query of this.queries.values()) {
-      if (query.pending.size) {
-        return true;
-      }
-    }
-    return false;
+  constructor(private readonly options: CodexCatalogIndexOptions) {
+    this.rolloutScanner = options.localSessionsRoot
+      ? new CodexCatalogRolloutScanner(options.localSessionsRoot)
+      : undefined;
+    this.runBackground = options.runBackground ?? ((run) => run());
+    this.persistence = new CodexCatalogPersistence(options.state, (error) => this.report(error));
+    this.events = new CodexCatalogIndexEvents({
+      get: (id) => this.rows.get(id),
+      updateStatus: (id, status, source) => {
+        this.liveStatus.update(id, status, source);
+        if (status.status === "notLoaded") {
+          this.liveSettings.withdraw(id, source);
+        }
+      },
+      updateSettings: (id, settings, source) => this.liveSettings.update(id, settings, source),
+      rename: (id, name) => {
+        this.nativeDirty = true;
+        this.names.update(id, name);
+        const row = this.rows.get(id);
+        if (row && !this.closed) {
+          this.put(row);
+        }
+      },
+      upsert: (thread) => this.upsertThread(thread),
+      reserveTurnStartOrder: () => this.ordering.reserveEvent(),
+      requestNativeRefresh: () => (this.nativeDirty = true),
+      refresh: (id, readThread, sourceOrder) => this.refreshThread(id, readThread, sourceOrder),
+      archive: (id) => this.archive(id),
+      remove: (id) => {
+        this.nativeDirty = true;
+        this.remove(id);
+      },
+      report: (error) => this.report(error),
+    });
+    this.unsubscribe = subscribeCodexCatalogEvents(
+      options.homeId,
+      (event, readThread, source) => this.events.handle(event, readThread, source),
+      {
+        onEphemeralThread: (id) => this.remove(id),
+        onClose: (source) => {
+          this.liveStatus.invalidate(source);
+          this.liveSettings.invalidate(source);
+        },
+        onResume: (response, source) => {
+          this.liveSettings.update(response.thread.id, response, source);
+          return this.upsertThread(setCodexCatalogSource(response.thread, source));
+        },
+        onRemoteReady: () => {
+          if (this.closed || options.localSessionsRoot) {
+            return;
+          }
+          if (!this.initializing) {
+            this.initialized = false;
+            this.scheduleHydration();
+          }
+        },
+      },
+    );
   }
 
-  private async produce(
-    query: Query,
-    params: CodexThreadListParams,
-    read: CodexCatalogIndexRead,
-  ): Promise<CodexSessionCatalogPage> {
-    const prior = query.head;
-    if (params.cursor || !prior) {
-      const native = await read(params);
-      for (const row of native.rows) {
-        query.rows.set(row.threadId, row);
+  private assertCurrent(): void {
+    if (this.closed) {
+      throw new Error("Codex resident catalog is closed");
+    }
+    try {
+      this.options.assertCurrent();
+    } catch (error) {
+      void this.close();
+      throw error;
+    }
+  }
+
+  private report(error: unknown): void {
+    const overflow = CodexCatalogResponseTooLargeError.fromError(error);
+    if (overflow && overflow === this.reportedOverflow) {
+      return;
+    }
+    this.reportedOverflow = overflow;
+    if (!this.closed && !this.stopForTerminalFailure(error)) {
+      embeddedAgentLog.warn("Codex resident catalog background update failed", { error });
+    }
+  }
+
+  private withName(row: CodexCatalogIndexRow): CodexCatalogIndexRow {
+    const known = this.names.get(row.threadId);
+    const name = known !== undefined ? known : this.rows.get(row.threadId)?.page.sessions[0]?.name;
+    return applyCodexCatalogName(row, name);
+  }
+
+  private put(candidate: CodexCatalogIndexRow): void {
+    if (this.closed) {
+      return;
+    }
+    const previous = this.rows.get(candidate.threadId);
+    const preview = candidate.preview ?? previous?.preview;
+    const patched = this.withName({ ...candidate, ...(preview !== undefined ? { preview } : {}) });
+    const row = {
+      ...patched,
+      page: codexCatalogMetadataPage(patched.page),
+      ...(patched.rolloutPath
+        ? { rolloutPath: codexCatalogRolloutLogicalPath(patched.rolloutPath) }
+        : {}),
+      sourceOrder: this.ordering.position(patched, previous),
+    };
+    if (isDeepStrictEqual(previous, row)) {
+      return;
+    }
+    this.previews.retain(row, previous);
+    const oldest = retainCodexCatalogRow(this.rows, row);
+    this.overflow ||= this.rows.size >= CODEX_CATALOG_MAX_ROWS;
+    if (oldest?.threadId === row.threadId) {
+      this.previews.release(row.preview);
+      return;
+    }
+    if (oldest) {
+      this.evict(oldest.threadId, oldest);
+    }
+    this.ordering.put(row, previous);
+    this.persistence.put(row);
+  }
+
+  private evict(threadId: string, row = this.rows.get(threadId)): void {
+    this.rows.delete(threadId);
+    if (row) {
+      this.previews.release(row.preview);
+      this.ordering.remove(row);
+    }
+    this.persistence.remove(threadId);
+  }
+
+  private remove(threadId: string): void {
+    this.evict(threadId);
+    this.liveStatus.delete(threadId);
+    this.liveSettings.delete(threadId);
+    this.names.delete(threadId);
+  }
+
+  async initialize(): Promise<void> {
+    this.assertCurrent();
+    if (this.terminalFailure) {
+      throw this.terminalFailure;
+    }
+    clearImmediate(this.hydration);
+    this.hydration = undefined;
+    if (this.initialized && !this.needsNativeRefresh) {
+      return;
+    }
+    if (!this.initializing) {
+      this.availability.begin();
+      this.initializing = (async () => {
+        await this.restore();
+        await this.persistence.pruneObsolete(this.obsoleteStoredKeys, this.rows.values());
+        this.obsoleteStoredKeys.clear();
+        await this.reconcilingNative?.catch((error: unknown) => this.report(error));
+        if (!this.initialized) {
+          await this.hydrate(this.availability.complete);
+        } else if (this.needsNativeRefresh) {
+          await this.reconcile();
+          await this.reconcileNative();
+        }
+        this.needsNativeRefresh = false;
+        this.initialized = true;
+        this.startCurrency();
+      })()
+        .catch((error: unknown) => {
+          this.availability.fail(error);
+          this.stopForTerminalFailure(error);
+          throw error;
+        })
+        .finally(() => {
+          this.initializing = undefined;
+        });
+    }
+    return this.initializing;
+  }
+
+  private async restore(): Promise<void> {
+    if (this.restored) {
+      return;
+    }
+    this.restoring ??= (async () => {
+      try {
+        const snapshot = await this.persistence.readSnapshot();
+        this.assertCurrent();
+        if (snapshot.cleanupIncomplete) {
+          this.persistence.invalidate(
+            new Error("Codex catalog obsolete snapshot exceeds its cleanup limit"),
+          );
+        }
+        for (const key of snapshot.obsolete) {
+          this.obsoleteStoredKeys.add(key);
+        }
+        let restoredRows = 0;
+        for (const row of snapshot.rows) {
+          if (++restoredRows % 128 === 0) {
+            await nextTurn();
+            this.assertCurrent();
+          }
+          const restored = row.rolloutPath
+            ? { ...row, rolloutPath: codexCatalogRolloutLogicalPath(row.rolloutPath) }
+            : row;
+          const patched = this.withName(restored);
+          if (patched !== restored) {
+            this.persistence.put(patched);
+          }
+          const previous = this.rows.get(patched.threadId);
+          this.previews.retain(patched, previous);
+          const evicted = retainCodexCatalogRow(this.rows, patched);
+          if (evicted) {
+            this.evict(evicted.threadId, evicted);
+          }
+          if (evicted !== patched) {
+            this.ordering.put(patched, previous);
+          }
+          this.ordering.restore(row);
+        }
+        this.overflow ||= snapshot.overflow || this.rows.size >= CODEX_CATALOG_MAX_ROWS;
+        if (snapshot.complete) {
+          this.availability.publish(undefined, true);
+          this.initialized = true;
+          this.needsNativeRefresh = true;
+          this.startCurrency();
+        }
+      } catch (error) {
+        this.persistence.invalidate(error);
       }
-      pruneMapToMaxSize(
-        query.rows,
-        CODEX_CATALOG_NATIVE_PAGE_LIMIT * CODEX_SESSION_CATALOG_LIST_CACHE_MAX_ENTRIES,
+      this.restored = true;
+    })();
+    await this.restoring;
+  }
+
+  private scheduleHydration(): void {
+    if ((this.initialized && !this.needsNativeRefresh) || this.initializing || this.closed) {
+      return;
+    }
+    if (this.terminalFailure || this.hydration) {
+      return;
+    }
+    this.hydration = setImmediate(() => {
+      this.hydration = undefined;
+      void this.runBackground(() => this.initialize()).catch((error: unknown) =>
+        this.report(error),
       );
-      const page = catalogPage(native);
-      if (!params.cursor) {
-        query.head = { native, page, refreshedAt: this.now(), probes: 0 };
-      }
-      return page;
+    });
+    this.hydration.unref();
+  }
+
+  private stopForTerminalFailure(error: unknown): boolean {
+    const failure = findCodexAppServerSpawnError(error);
+    if (!failure) {
+      return false;
+    }
+    if (!this.closed && !this.terminalFailure) {
+      this.terminalFailure = failure;
+      this.stopCurrency();
+      reportCodexCatalogSpawnFailure(failure);
+    }
+    return true;
+  }
+
+  private refreshNativeIfDue(): void {
+    if (!this.currencyTimer || Date.now() < this.nextNativeAt || this.safetyRefresh) {
+      return;
     }
 
-    const first = prior.native.rows[0];
-    const second = prior.native.rows[1];
-    // A distinct newest second lets an unchanged one-row probe reuse the page.
-    // Tied heads need the full page and overlap, since API timestamps expose only seconds.
-    if (
-      prior.probes < HEAD_REFRESH_INTERVAL - 1 &&
-      first?.recencyAt != null &&
-      second?.recencyAt != null &&
-      first.recencyAt > second.recencyAt
-    ) {
-      const probe = await read({ ...params, limit: 1 });
-      const candidate = probe.rows[0];
-      if (probe.rows.length === 1 && candidate && unchanged(first, candidate)) {
-        const page = { ...prior.page };
-        query.head = { ...prior, page, refreshedAt: this.now(), probes: prior.probes + 1 };
-        return page;
+    const refresh = async () => {
+      if (this.currencyWork) {
+        await this.currencyWork;
       }
-    }
+      if (this.closed || this.terminalFailure || Date.now() < this.nextNativeAt) {
+        return;
+      }
+      const run = () => this.reconcileNative(true);
+      await Promise.resolve()
+        .then(() => this.runBackground(run))
+        .catch((error: unknown) => {
+          this.report(
+            new Error(
+              `Codex catalog reconciliation failed; waiting for the next safety interval and catalog demand: ${coerceErrorMessage(error)}`,
+              { cause: error },
+            ),
+          );
+        });
+      this.nextNativeAt = Date.now() + SAFETY_INTERVAL_MS;
+    };
+    this.safetyRefresh = refresh().finally(() => {
+      this.safetyRefresh = undefined;
+    });
+  }
 
-    const previousHead = new Map<string, CodexCatalogIndexRow>();
-    for (const row of prior.native.rows) {
-      previousHead.set(row.threadId, row);
+  private startCurrency(): void {
+    if (this.closed || this.terminalFailure || this.currencyTimer) {
+      return;
     }
-    const started = performance.now();
-    const changed = new Map<string, CodexCatalogIndexRow>();
-    const remaining = new Map(query.rows);
-    let oldestRecencyAt: number | undefined;
-    for (const row of remaining.values()) {
-      if (row.recencyAt === null) {
-        oldestRecencyAt = undefined;
-        break;
+    this.nextNativeAt = Date.now() + SAFETY_INTERVAL_MS;
+    this.nextFilesAt = this.nextNativeAt;
+    this.currencyTimer = setInterval(() => {
+      if (this.currencyWork) {
+        return;
       }
-      oldestRecencyAt = Math.min(oldestRecencyAt ?? Infinity, row.recencyAt);
+      const startedAt = Date.now();
+      const filesDue = this.rolloutScanner !== undefined && startedAt >= this.nextFilesAt;
+      const nativeDue = this.nativeDirty && !this.safetyRefresh;
+      if (!filesDue && !nativeDue) {
+        return;
+      }
+      if (nativeDue) {
+        this.nativeDirty = false;
+      }
+      if (filesDue) {
+        this.nextFilesAt = startedAt + SAFETY_INTERVAL_MS;
+      }
+      const run = async () => {
+        if (filesDue) {
+          await this.reconcile();
+        }
+        if (nativeDue) {
+          await this.reconcileNative(false);
+        }
+      };
+      this.currencyWork = this.runBackground(run)
+        .catch((error: unknown) => {
+          this.report(
+            new Error(
+              `Codex catalog reconciliation failed; waiting for new activity or the next file safety cycle: ${coerceErrorMessage(error)}`,
+              { cause: error },
+            ),
+          );
+        })
+        .finally(() => {
+          this.currencyWork = undefined;
+        });
+    }, 30_000);
+    this.currencyTimer.unref();
+    if (this.rolloutScanner) {
+      this.initialScan = setTimeout(() => {
+        this.initialScan = undefined;
+        void this.reconcile().catch((error: unknown) => this.report(error));
+      }, 0);
+      this.initialScan.unref();
     }
-    const cursors = new Set<string>();
-    const head = await read(params);
-    let native = head;
-    let overlap = false;
-    let exhausted = false;
-    let lastRecencyAt: number | null = null;
-    for (let i = 0; i < MAX_NATIVE_PAGES_PER_REFRESH; i++) {
-      const stable =
-        native.rows.length > 0 &&
-        native.rows.every((row) =>
-          unchanged(query.rows.get(row.threadId) ?? previousHead.get(row.threadId), row),
+  }
+
+  private stopCurrency(): void {
+    clearImmediate(this.hydration);
+    this.hydration = undefined;
+    clearInterval(this.currencyTimer);
+    this.currencyTimer = undefined;
+    clearTimeout(this.initialScan);
+    this.initialScan = undefined;
+  }
+
+  private observeFields(row: CodexCatalogIndexRow): void {
+    const session = row.page.sessions[0];
+    if (!session) {
+      return;
+    }
+    this.liveStatus.observe(row);
+    if (session.name !== undefined) {
+      this.names.update(row.threadId, session.name);
+      const current = this.rows.get(row.threadId);
+      if (current && current.page.sessions[0]?.name !== session.name) {
+        this.put(current);
+      }
+    }
+  }
+
+  private reconcileNative(full = true): Promise<void> {
+    if (!this.options.localSessionsRoot && this.initializing && !this.initialized) {
+      return this.initializing;
+    }
+    if (!this.reconcilingNative) {
+      this.reconcilingNative = this.hydrate(true, !full).finally(() => {
+        this.reconcilingNative = undefined;
+      });
+    }
+    return this.reconcilingNative;
+  }
+
+  private hydrate(useStateDbOnly = false, incremental = false): Promise<void> {
+    const run = () => this.hydratePages(useStateDbOnly, incremental);
+    return this.options.runNativeWalk?.(run) ?? run();
+  }
+
+  private async hydratePages(useStateDbOnly: boolean, incremental: boolean): Promise<void> {
+    this.assertCurrent();
+    const files =
+      this.rolloutScanner && !useStateDbOnly
+        ? (await this.rolloutScanner.scan(new Set())).files
+        : new Map<string, NonNullable<CodexCatalogIndexRow["fingerprint"]>>();
+    this.assertCurrent();
+    let frontier: CodexCatalogOrderKey | undefined;
+    const batchOrder = this.ordering.captureBatch(this.availability.complete);
+    const trackRemovals = !incremental && (!useStateDbOnly || !this.options.localSessionsRoot);
+    const remaining = trackRemovals ? new Map(this.rows) : undefined;
+    const pages = readCodexCatalogHydrationPages(async (params, remainingRows) => {
+      this.assertCurrent();
+      return await this.options.readNative(params, remainingRows);
+    }, useStateDbOnly);
+    for await (const page of pages) {
+      this.assertCurrent();
+      let sourceOrder = page.offset;
+      let changed = false;
+      for (const id of page.excludedThreadIds ?? []) {
+        changed ||= this.rows.has(id);
+        this.remove(id);
+      }
+      for (const row of page.rows) {
+        const position = sourceOrder++;
+        if (position >= CODEX_CATALOG_MAX_ROWS) {
+          continue;
+        }
+        remaining?.delete(row.threadId);
+        const previous = this.rows.get(row.threadId);
+        this.observeFields(row);
+        const fingerprint = resolveCodexCatalogRolloutFingerprint(
+          row.rolloutPath,
+          useStateDbOnly ? previous : undefined,
+          files,
         );
-      for (const row of native.rows) {
-        changed.set(row.threadId, row);
-        remaining.delete(row.threadId);
+        this.put({
+          ...row,
+          sourceOrder: batchOrder(row, previous, position),
+          ...(fingerprint ? { fingerprint } : {}),
+        });
+        changed ||= this.rows.get(row.threadId) !== previous;
+        frontier = this.rows.get(row.threadId) ?? frontier;
       }
-      lastRecencyAt = native.rows.at(-1)?.recencyAt ?? null;
-      const cursor = native.nextCursor;
-      exhausted = !cursor;
-      if (!cursor || overlap || (!stable && remaining.size === 0)) {
-        break;
-      }
-      if (cursors.has(cursor) || cursor === params.cursor) {
-        throw new Error("Codex session catalog returned a repeated refresh cursor");
-      }
-      // Stop at the visited prefix; older inventory stays reachable through native cursors.
       if (
-        !stable &&
-        lastRecencyAt !== null &&
-        oldestRecencyAt !== undefined &&
-        lastRecencyAt < oldestRecencyAt
+        incremental &&
+        ((!changed && page.rows.length > 0) || sourceOrder >= CODEX_CATALOG_MAX_ROWS)
       ) {
         break;
       }
-      overlap = stable;
-      cursors.add(cursor);
-      if (
-        i + 1 === MAX_NATIVE_PAGES_PER_REFRESH ||
-        (!overlap && performance.now() - started >= 1_000)
-      ) {
-        break;
-      }
-      await nextTurn();
-      native = await read({ ...params, cursor });
-    }
-    // Publish only after the walked pages settle. Failure leaves the old watermark retryable.
-    for (const [id, row] of remaining) {
-      if (
-        exhausted ||
-        (lastRecencyAt !== null && row.recencyAt !== null && row.recencyAt > lastRecencyAt)
-      ) {
-        query.rows.delete(id);
+      if (page.nextCursor) {
+        this.availability.publish(frontier);
+        await nextTurn();
+        this.assertCurrent();
       }
     }
-    for (const [id, row] of changed) {
-      query.rows.set(id, row);
+    remaining?.forEach((row, id) => {
+      if (this.rows.get(id) === row) {
+        this.remove(id);
+      }
+    });
+    this.availability.publish(frontier, true);
+    await this.persistence.finishHydration(this.overflow);
+  }
+
+  reconcile(): Promise<void> {
+    if (!this.reconciling) {
+      this.reconciling = this.reconcileFiles().finally(() => {
+        this.reconciling = undefined;
+      });
     }
-    pruneMapToMaxSize(
-      query.rows,
-      CODEX_CATALOG_NATIVE_PAGE_LIMIT * CODEX_SESSION_CATALOG_LIST_CACHE_MAX_ENTRIES,
+    return this.reconciling;
+  }
+
+  private async reconcileFiles(): Promise<void> {
+    const root = this.options.localSessionsRoot;
+    if (!root || !this.rolloutScanner || !this.initialized || this.closed) {
+      return;
+    }
+    this.assertCurrent();
+    this.observedFiles = await reconcileCodexCatalogFiles(root, {
+      rows: this.rows,
+      observedFiles: this.observedFiles,
+      scanner: this.rolloutScanner,
+      assertCurrent: () => this.assertCurrent(),
+      requestNativeRefresh: () => (this.nativeDirty = true),
+      report: (error) => this.report(error),
+      put: (row) => this.put(row),
+      remove: (id) => this.remove(id),
+    });
+  }
+
+  async upsertThread(thread: CodexThread): Promise<void> {
+    try {
+      this.assertCurrent();
+    } catch {
+      return;
+    }
+    this.nativeDirty = true;
+    const prepared = projectCodexCatalogNativeThread(thread, sanitizeTerminalText);
+    try {
+      await this.projections.run(() => this.projectThread(prepared));
+    } catch (error) {
+      if (!(error instanceof CodexCatalogProjectionCapacityError)) {
+        throw error;
+      }
+      this.report(error);
+    }
+  }
+
+  private refreshThread(
+    id: string,
+    readThread: (id: string) => Promise<CodexThread>,
+    sourceOrder: number | undefined,
+  ): Promise<void> {
+    this.assertCurrent();
+    return this.projections.run(async () => {
+      const thread = await readThread(id);
+      const prepared = projectCodexCatalogNativeThread(thread, sanitizeTerminalText);
+      if (prepared.id !== id) {
+        throw new Error("Codex catalog refresh returned a different thread");
+      }
+      if (!this.closed) {
+        await this.projectThread(prepared, sourceOrder);
+      }
+    });
+  }
+
+  private async projectThread(
+    thread: ReturnType<typeof projectCodexCatalogNativeThread>,
+    sourceOrder?: number,
+  ): Promise<void> {
+    const projected = await projectCodexCatalogPage(
+      { data: [thread] },
+      { localSessionsRoot: this.options.localSessionsRoot },
     );
-    const page = catalogPage(head);
-    query.head = { native: head, page, refreshedAt: this.now(), probes: 0 };
-    return page;
+    if (this.closed) {
+      return;
+    }
+    const row = projected.rows[0];
+    if (row) {
+      this.observeFields(row);
+    }
+    if (projected.excludedThreadIds?.includes(thread.id)) {
+      this.remove(thread.id);
+    }
+    if (row) {
+      const previous = this.rows.get(thread.id);
+      const fingerprint = resolveCodexCatalogRolloutFingerprint(row.rolloutPath, previous);
+      this.put({
+        ...row,
+        ...(sourceOrder !== undefined ? { sourceOrder } : {}),
+        ...(fingerprint ? { fingerprint } : {}),
+      });
+    }
+  }
+
+  archive(threadId: string): void {
+    if (this.closed) {
+      return;
+    }
+    this.nativeDirty = true;
+    this.liveStatus.delete(threadId);
+    this.liveSettings.delete(threadId);
+    this.names.delete(threadId);
+    const row = this.rows.get(threadId);
+    if (row) {
+      this.put({ ...row, archived: true });
+    } else {
+      this.persistence.remove(threadId);
+    }
+  }
+
+  get(threadId: string): CodexCatalogIndexRow | undefined {
+    return this.rows.get(threadId);
+  }
+
+  hasActiveWork(): boolean {
+    return Boolean(
+      this.initializing ||
+      (!this.restored && this.restoring) ||
+      this.reconciling ||
+      this.reconcilingNative ||
+      this.projections.hasActiveWork() ||
+      this.hydration !== undefined ||
+      this.initialScan !== undefined ||
+      this.currencyWork !== undefined ||
+      this.safetyRefresh !== undefined ||
+      this.events.hasActiveWork() ||
+      this.persistence.hasActiveWork(),
+    );
   }
 
   async list(
     params: CodexSessionCatalogPageParams,
-    read: CodexCatalogIndexRead,
+    deadline = performance.now() + (this.options.requestTimeoutMs ?? 60_000),
   ): Promise<CodexSessionCatalogPage> {
-    const limit = Math.min(normalizeLimit(params.limit, "limit"), CODEX_CATALOG_NATIVE_PAGE_LIMIT);
-    const cursor = readControlCursor(params.cursor, "request");
-    const key = String(limit);
-    let query = this.queries.get(key);
-    if (!query) {
-      query = { rows: new Map(), pending: new Map() };
-      this.queries.set(key, query);
-    }
-    this.queries.delete(key);
-    this.queries.set(key, query);
-    for (const [oldKey, old] of this.queries) {
-      if (this.queries.size <= CODEX_SESSION_CATALOG_LIST_CACHE_MAX_ENTRIES) {
-        break;
-      }
-      if (oldKey !== key && old.pending.size === 0) {
-        this.queries.delete(oldKey);
-      }
-    }
-    const pendingKey = cursor ?? "";
-    const pending = query.pending.get(pendingKey);
-    if (pending) {
-      return await pending;
-    }
-    if (
-      !cursor &&
-      !query.stale &&
-      query.head &&
-      query.head.refreshedAt + CODEX_CATALOG_CACHE_TTL_MS > this.now()
-    ) {
-      return query.head.page;
-    }
-    if (!cursor) {
-      query.stale = true;
-    }
-    const page = this.produce(
-      query,
-      {
-        archived: false,
-        modelProviders: [],
-        sortKey: "recency_at",
-        sortDirection: "desc",
-        limit,
-        ...(cursor ? { cursor } : {}),
-        ...(this.cwd ? { cwd: this.cwd } : {}),
-      },
-      read,
-    )
-      .then((value) => {
-        if (!cursor) {
-          query.stale = false;
+    return await withCodexCatalogListRequest(async (request) => {
+      const expiresAt = request.constrainDeadline(deadline);
+      const cursor = readCodexCatalogCursor(this.options.homeId, params);
+      const query =
+        cursor.kind === "resident" ? prepareCodexCatalogQuery(params, cursor) : undefined;
+      await this.availability.until(this.restore(), expiresAt);
+      this.assertCurrent();
+      this.scheduleHydration();
+      for (;;) {
+        this.assertCurrent();
+        const ordered = this.ordering.read();
+        const page = query?.(ordered, this.liveStatus, this.liveSettings, this.availability);
+        if (
+          cursor.kind === "native" ||
+          (this.overflow && (params.cwd || params.searchTerm || (page && !page.nextCursor)))
+        ) {
+          return await this.nativePages.list(params, cursor, this.options, request);
         }
-        return value;
-      })
-      .finally(() => {
-        query.pending.delete(pendingKey);
-        this.onSettled();
-        for (const [oldKey, old] of this.queries) {
-          if (this.queries.size <= CODEX_SESSION_CATALOG_LIST_CACHE_MAX_ENTRIES) {
-            break;
-          }
-          if (old.pending.size === 0) {
-            this.queries.delete(oldKey);
-          }
+        if (page) {
+          this.refreshNativeIfDue();
+          return page;
         }
-      });
-    query.pending.set(pendingKey, page);
-    return await page;
+        await this.availability.next(expiresAt);
+      }
+    });
   }
-}
 
-function pruneIndexes(indexes: Map<string, CodexCatalogIndex>, protectedIndex?: CodexCatalogIndex) {
-  for (const [key, index] of indexes) {
-    if (indexes.size <= CODEX_SESSION_CATALOG_LIST_CACHE_MAX_ENTRIES) {
-      break;
-    }
-    if (index !== protectedIndex && !index.hasPendingWork()) {
-      indexes.delete(key);
-    }
+  retire(): Promise<void> {
+    this.closed = true;
+    this.availability.fail(new Error("Codex resident catalog is closed"));
+    this.liveStatus.invalidate();
+    this.liveSettings.invalidate();
+    this.unsubscribe();
+    this.stopCurrency();
+    return Promise.all([this.persistence.retire(), this.rolloutScanner?.close()]).then(() => {});
   }
-}
 
-export function createCodexCatalogIndexResolver(params: { now: () => number }) {
-  const indexes = new WeakMap<OpenClawConfig, Map<string, Map<string, CodexCatalogIndex>>>();
-  const noConfig: OpenClawConfig = {};
-  return (
-    agentId: string | undefined,
-    source:
-      | (Pick<CodexCatalogHome, "sourceHomeId"> & Partial<Pick<CodexCatalogHome, "agentDir">>)
-      | undefined,
-    runtime: CodexCatalogHome["appServer"],
-    config: OpenClawConfig = noConfig,
-    cwd?: string,
-  ) => {
-    let bySource = indexes.get(config);
-    if (!bySource) {
-      bySource = new Map();
-      indexes.set(config, bySource);
-    }
-    const sourceKey = JSON.stringify([
-      agentId,
-      source?.sourceHomeId,
-      buildCodexAppServerConnectionFingerprint(runtime, source?.agentDir),
+  async close(): Promise<void> {
+    await Promise.allSettled([
+      this.retire(),
+      this.initializing,
+      this.restoring,
+      this.reconciling,
+      this.reconcilingNative,
+      this.currencyWork,
+      this.safetyRefresh,
+      this.events.close(),
     ]);
-    let byCwd = bySource.get(sourceKey);
-    if (!byCwd) {
-      byCwd = new Map();
-      bySource.set(sourceKey, byCwd);
-    }
-    const cwdIndexes = byCwd;
-    const key = cwd?.trim() || "";
-    let index = cwdIndexes.get(key);
-    if (!index) {
-      index = new CodexCatalogIndex(params.now, key || undefined, () => pruneIndexes(cwdIndexes));
-    }
-    cwdIndexes.delete(key);
-    cwdIndexes.set(key, index);
-    pruneIndexes(cwdIndexes, index);
-    return index;
-  };
+    this.rows.clear();
+    this.previews.clear();
+    this.observedFiles.clear();
+    this.ordering.clear();
+  }
 }

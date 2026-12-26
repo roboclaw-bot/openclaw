@@ -1,89 +1,64 @@
 ---
-summary: "Long polling and webhook mode compared, with listener and durable ingress behavior"
+summary: "Long polling and webhook mode compared, with Gateway routes and upgrade steps"
 read_when:
   - Choosing between long polling and webhook mode
-  - Putting a reverse proxy in front of the Telegram webhook listener
+  - Putting a reverse proxy in front of the Telegram Gateway webhook route
 title: "Telegram transports"
 sidebarTitle: "Transports"
 ---
 
-Long polling is the default. Webhook mode is the alternative when an HTTPS ingress is available.
+Long polling is the default and needs no public URL. Use webhook mode when you have a public HTTPS address.
 
-## Long polling and webhooks
+<a id="long-polling-and-webhooks" />
+<a id="long-polling-vs-webhook" />
 
-<AccordionGroup>
-  <Accordion title="Long polling vs webhook">
-    Default is long polling. For webhook mode, set `channels.telegram.webhookUrl` and `channels.telegram.webhookSecret`; optional `webhookPath` (default `/telegram-webhook`), `webhookHost` (default `127.0.0.1`), `webhookPort` (default `8787`), `webhookCertPath` (self-signed cert PEM for direct-IP or no-domain setups).
+## Webhook mode
 
-    The listener reserves `/healthz` for health checks, so `webhookPath` must use a different route. If an existing setup uses `/healthz`, choose another route, update the path in `webhookUrl` and the reverse proxy mapping, then verify that [hot reload](/gateway/configuration/hot-reload) applied the listener change with `openclaw channels status --probe`.
+Point your public HTTPS address at the Gateway HTTP port (default `18789`) and `webhookPath`.
 
-    In long-polling mode, OpenClaw saves its restart position after an update is committed to the durable ingress queue. A failed handler remains retryable from that queue.
+| Key under `channels.telegram` | Default             | Description                                                                  |
+| ----------------------------- | ------------------- | ---------------------------------------------------------------------------- |
+| `webhookUrl`                  | unset               | Public callback URL. Setting it turns on webhook mode                        |
+| `webhookSecret`               | unset               | Required with `webhookUrl`. Telegram sends it with every request             |
+| `webhookPath`                 | `/telegram-webhook` | Gateway route                                                                |
+| `webhookCertPath`             | unset               | Self-signed certificate (PEM) for direct-IP or no-domain setups              |
+| `legacyWebhook`               | unset               | `false` or `{ port, host }`. Extra listening port kept from an older install |
 
-    The local listener binds to `127.0.0.1:8787` by default. For public ingress, put a reverse proxy in front of the local port, or set `webhookHost: "0.0.0.0"` intentionally.
+- OpenClaw registers `webhookUrl` with Telegram unchanged. `gateway.publicOrigin` does not replace it.
+- The Telegram secret protects this route, so it needs no Gateway token.
+- Do not use `/health`, `/healthz`, `/ready`, `/readyz`, `/startup`, `/startupz`, or anything under `/api/channels` as `webhookPath`.
+- Accounts can share a path only when their secrets differ. A request that matches more than one account is rejected.
+- A `200` response with `x-openclaw-delivery-accepted: durable` means OpenClaw stored the update. Errors and health checks omit the header.
 
-    Webhook mode validates request guards, the Telegram secret token, and the JSON body, then commits the update to its durable ingress queue before returning an empty `200`. Successful durable adoption includes `x-openclaw-delivery-accepted: durable`; health, routing, authentication, validation, and storage-error responses omit this header. Reverse proxies and host controllers can require the header to distinguish OpenClaw adoption from a generic empty `200` without inferring acceptance from response timing.
+Check a change with `openclaw channels status --probe`.
 
-    After the durable write, OpenClaw claims and processes updates through the core channel-ingress drain (per-chat/per-topic lanes, complete at turn adoption, pre-adoption stall timeout). Slow agent turns do not hold Telegram's delivery ACK.
+## Move an older webhook port to the Gateway
 
-  </Accordion>
-</AccordionGroup>
+Older installs listened on `127.0.0.1:8787`. When you upgrade, run `openclaw doctor --fix`. Doctor keeps that port working with a `legacyWebhook` pin and migrates `webhookPort` and `webhookHost` into it. New installs open no extra port.
 
-## Ingress acknowledgment boundary
+To retire the old port, do one of these:
 
-Telegram acknowledgment is gated by durable queue admission, not by plugin
-hooks or completion of an agent turn. Webhook mode uses the boundary described
-above; long polling uses this sequence:
+- **Change the callback.** Set `webhookUrl` to the public URL of the Gateway route and remove `legacyWebhook`.
+- **Keep the callback.** Point the reverse proxy at the Gateway port, verify incoming messages, then set `legacyWebhook: false`.
 
-1. The polling worker receives one Telegram update and waits.
-2. OpenClaw transactionally enqueues the raw update in the account-scoped
-   `channel_ingress_events` queue in `state/openclaw.sqlite`.
-3. After enqueue succeeds, OpenClaw schedules persistence of the restart offset
-   and acknowledges the worker, allowing polling to continue.
-4. The shared drain processes the queued update separately. If admission fails,
-   OpenClaw rejects the worker acknowledgment instead of silently advancing.
+Keep `meta.migrations.webhookListeners` so Doctor does not add the pin again. See [webhook migrations](/gateway/doctor/config-migrations#channel-webhook-listeners) for included and read-only config sources.
 
-`offset queued` means the restart-offset write was scheduled, not committed. A
-crash before that write finishes can make Telegram redeliver an update that is
-already queued. The queue rejects the same transport event ID only while its
-pending row, completed tombstone, or failed row remains. This is bounded replay
-deduplication, not exactly-once processing. See
-[durable ingress and replay dedupe](/plugins/sdk-channel-plugins/durable-ingress#durable-ingress-and-replay-dedupe).
+Named accounts inherit `legacyWebhook`; set `false` on an account to disable it there. The old port also answers `/healthz` with `200 ok`, so move proxy health checks to the Gateway's own.
 
-### Replay limits
+A separately installed Telegram plugin needs OpenClaw 2026.9.8 or newer. Upgrade OpenClaw before the plugin.
 
-For each Telegram account queue, completed tombstones and failed rows are
-retained for up to 30 days and capped at 1,000 entries per class. Whichever
-limit is reached first ends retention for that class. Completion scrubs the
-inbound payload and metadata while retaining the event identity.
+<a id="ingress-acknowledgment-boundary" />
+<a id="replay-limits" />
+<a id="shutdown" />
+<a id="plugin-hooks" />
 
-A crash after a side effect but before queue completion can repeat that side
-effect. See [transport retention](/plugins/sdk-channel-plugins/durable-ingress#transport-classes-and-retention),
-[at-least-once side effects](/plugins/sdk-channel-plugins/durable-ingress#at-least-once-side-effects),
-and [inbound dead letters](/cli/channels#inbound-dead-letters).
+## Restarts and duplicate messages
 
-The documented durability boundary is successful completion of the SQLite
-transaction, not a separate per-event fsync guarantee. Use a persistent state
-directory; deleting it loses both queued updates and the saved polling offset.
+OpenClaw saves each update in `state/openclaw.sqlite` before it acknowledges Telegram, in both modes, so queued messages survive a restart. Use a persistent state directory: deleting it loses queued updates and the polling position.
 
-### Shutdown
+- A crash after an action but before the update is marked complete can repeat that action. See [at-least-once side effects](/plugins/sdk-channel-plugins/durable-ingress#at-least-once-side-effects).
+- Switching the account to a different bot clears updates queued for the old bot. Rotating the same bot's token keeps them.
+- When you upgrade from an older queue format, updates older than 24 hours are skipped with one warning, so stale instructions do not run.
+- List updates that failed for good with [inbound dead letters](/cli/channels#inbound-dead-letters).
 
-Long polling and webhook accounts wait for already-admitted replay commits or
-rollbacks even after their 15-second ingress shutdown grace expires. Accepted
-group introductions remain tracked through their existing 60-second agent-turn
-budget and the following dedupe commit before account shutdown completes.
-Cancellation before an introduction is accepted prevents it from starting.
-Ordinary handler and bot shutdown grace periods remain unchanged.
-
-### Plugin hooks
-
-No plugin hook can defer Telegram's transport acknowledgment until plugin-owned
-persistence completes:
-
-- `message_received` is a fire-and-forget observation of an accepted inbound turn.
-- `before_dispatch` is a conditional claim before normal model dispatch.
-- `before_agent_run` is a gate immediately before model submission and runs only
-  when a model turn reaches that stage.
-
-None receives the raw update as a persistence boundary. See
-[message and delivery hooks](/plugins/hooks/messages) and the
-[hook catalog](/plugins/hooks/reference#hook-catalog).
+Plugin hooks cannot delay the acknowledgment to Telegram. See [message and delivery hooks](/plugins/hooks/messages).

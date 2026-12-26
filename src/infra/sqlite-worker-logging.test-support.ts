@@ -4,7 +4,6 @@ import type { SqliteWorkerBackend } from "./sqlite-worker-contract.js";
 
 export type LoggingOperations = { echo: { input: string; output: { value: string } } };
 
-// The fixture exercises worker messaging and logging without native database work.
 export function createSqliteWorkerBackend(input: {
   logFile: string;
 }): SqliteWorkerBackend<LoggingOperations> {
@@ -18,6 +17,9 @@ export function createSqliteWorkerBackend(input: {
     },
     async close() {
       await Promise.resolve();
+      for (let index = 0; index < 128; index++) {
+        log.debug(`worker teardown diagnostic ${index}`);
+      }
       log.debug("worker fixture close");
     },
   };

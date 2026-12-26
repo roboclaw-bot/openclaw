@@ -1,6 +1,12 @@
-import { InvalidArgumentError, type Command } from "commander";
+import { Command, InvalidArgumentError } from "commander";
 
-/** Collect repeatable, comma-separated exact node command ids without treating patterns as globs. */
+export function createNodeWorkerCommand(): Command {
+  return new Command("worker")
+    .description("Run the private macOS app node-host worker")
+    .option("--desktop-sharing", "Enable the app's desktop viewer capability")
+    .option("--no-desktop-sharing", "Disable the app's desktop viewer capability");
+}
+
 function collectNodeCommandIds(value: string, previous: string[] = []): string[] {
   const ids = value.split(",").map((id) => id.trim());
   if (ids.some((id) => !id)) {
@@ -21,7 +27,6 @@ export function addNodeCommandOptions(command: Command): Command {
       "Advertise the full default command surface and forget any saved --commands allowlist",
     )
     .hook("preAction", (_command, actionCommand) => {
-      // Commander conflicts are local-only; include flags split across node and its leaf.
       const opts = actionCommand.optsWithGlobals();
       if (opts.allCommands && opts.commands !== undefined) {
         actionCommand.error("--all-commands cannot be combined with --commands", {

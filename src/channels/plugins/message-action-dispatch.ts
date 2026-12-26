@@ -1,15 +1,19 @@
-/**
- * Channel message action dispatcher.
- *
- * Runs plugin-owned message actions from the shared agent tool with sender trust checks.
- */
+import { stripPlainTextToolCallBlocks } from "../../../packages/tool-call-repair/src/index.js";
 import type { AgentToolResult } from "../../agents/runtime/index.js";
 import type { MessageActionAuthorization } from "../../gateway/message-action-turn-capability.js";
-import {
-  prepareMessageActionWriteAuthority,
-  withMessageActionWriteAuthority,
-} from "../../infra/outbound/message-action-write-authority.js";
+import { operatorRefusalText } from "../../gateway/operator-refusal.js";
+import { assertOutboundHandoffCurrent } from "../../infra/outbound/deliver-handoff.js";
+import { validateExplicitMessageAccountSelection } from "../../infra/outbound/message-account-selection.js";
+import { enforceMessageActionAllowlist } from "../../infra/outbound/outbound-policy.js";
+import { stampAgentControls } from "../../interactive/agent-control.js";
+import { getPluginRuntimeGatewayRequestScope } from "../../plugins/runtime/gateway-request-scope.js";
+import { normalizeAccountId } from "../../routing/account-id.js";
 import { withChannelReadAuthority } from "../../shared/channel-read-authority.js";
+import { stripUnsupportedCitationControlMarkers } from "../../shared/text/citation-control-markers.js";
+import { findCodeRegions } from "../../shared/text/code-regions.js";
+import { normalizeMessageChannel } from "../../utils/message-channel-normalize.js";
+import { assertChannelEnabled } from "../account-config-enabled.js";
+import { scheduledDiscordReadAccount } from "../scheduled-discord-read.js";
 import { normalizeConversationReadInvocationOrigin } from "./conversation-read-origin.js";
 import { resolveChannelDefaultAccountId } from "./helpers.js";
 import {
@@ -20,12 +24,58 @@ import {
   resolveExactCurrentConversationMatch,
   type CurrentConversationMatch,
 } from "./message-action-current-conversation.js";
+import {
+  resolveChannelMessageActionFacts,
+  type ChannelMessageActionName,
+  type ChannelMessageActionReadPolicy,
+} from "./message-action-names.js";
 import { resolveChannelPluginRegistration } from "./registry.js";
-import type {
-  ChannelMessageActionContext,
-  ChannelMessageActionName,
-  ChannelPlugin,
-} from "./types.js";
+import type { ChannelMessageActionContext } from "./types.core.js";
+import type { AnyChannelPlugin as ChannelPlugin } from "./types.plugin.js";
+
+async function prepareMessageActionWriteAuthority(params: {
+  context: ChannelMessageActionContext & { accountId: string };
+  plugin: ChannelPlugin;
+  hasRegistrationAuthority: boolean;
+  assertCurrent: () => void;
+}): Promise<ChannelMessageActionContext> {
+  const { context, plugin } = params;
+  const { action, channel, accountId } = context;
+  if (
+    !params.hasRegistrationAuthority ||
+    !plugin.actions?.writeAuthorityActions?.includes(action)
+  ) {
+    throw new Error(
+      `Scheduled ${channel}:${action} requires an active bundled or verified official plugin with write authorization support. Update and reload a supported plugin, then retry.`,
+    );
+  }
+  const assertCurrent = () => {
+    params.assertCurrent();
+    context.assertDirectAdapterHandoff?.();
+  };
+  assertCurrent();
+  const cfg = context.cfg;
+  enforceMessageActionAllowlist({ cfg, agentId: context.agentId, action });
+  await validateExplicitMessageAccountSelection({ cfg, channel, accountId, plugin });
+  assertCurrent();
+  const discoveryContext = {
+    cfg,
+    accountId,
+    agentId: context.agentId ?? undefined,
+    sessionKey: context.sessionKey ?? undefined,
+    sessionId: context.sessionId ?? undefined,
+    requesterSenderId: context.requesterSenderId ?? undefined,
+    senderIsOwner: context.senderIsOwner,
+  };
+  const available = plugin.actions.describeMessageToolAsync
+    ? await plugin.actions.describeMessageToolAsync(discoveryContext)
+    : plugin.actions.describeMessageTool(discoveryContext);
+  assertCurrent();
+  if (!available?.actions?.includes(action)) {
+    throw new Error(`Scheduled ${channel}:${action} is disabled for this account.`);
+  }
+  return { ...context, accountId, assertDirectAdapterHandoff: assertCurrent };
+}
 
 declare const serverOwnedConversationReadOrigin: unique symbol;
 
@@ -37,7 +87,6 @@ type ServerOwnedConversationReadOrigin = ReturnType<
 
 type ChannelMessageActionDispatchContext = Omit<ChannelMessageActionContext, "action"> & {
   action: unknown;
-  /** Host-only authority, removed before invoking any plugin callback. */
   messageActionAuthorization?: MessageActionAuthorization;
 };
 
@@ -48,95 +97,11 @@ type PreparedMessageActionReadContext = {
   actionPolicy: ChannelMessageActionReadPolicy;
   enforcement: MessageActionReadEnforcement;
   scheduledAccess?: ScheduledMessageActionAccess;
+  assertDashboardReadCurrent?: () => void;
   hasRegistrationAuthority: boolean;
   assertReadAuthorityCurrent?: () => void;
   assertAliasAuthorityCurrent: () => void;
 };
-
-type ChannelMessageActionReadPolicy =
-  | { readonly kind: "none" }
-  | {
-      readonly kind: "conversation-read";
-      readonly targetlessCache: "deny" | "bundled-current-context";
-    };
-
-const NO_CONVERSATION_READ = { kind: "none" } as const;
-const CONVERSATION_READ = { kind: "conversation-read", targetlessCache: "deny" } as const;
-const BUNDLED_CURRENT_CONTEXT_CACHE_READ = {
-  kind: "conversation-read",
-  targetlessCache: "bundled-current-context",
-} as const;
-
-// Exhaustive by design: every new core action must declare its read authority
-// before the dispatcher will compile.
-const CHANNEL_MESSAGE_ACTION_READ_POLICIES = {
-  send: NO_CONVERSATION_READ,
-  broadcast: NO_CONVERSATION_READ,
-  poll: NO_CONVERSATION_READ,
-  "poll-vote": CONVERSATION_READ,
-  react: CONVERSATION_READ,
-  reactions: CONVERSATION_READ,
-  read: CONVERSATION_READ,
-  edit: CONVERSATION_READ,
-  unsend: CONVERSATION_READ,
-  reply: NO_CONVERSATION_READ,
-  sendWithEffect: NO_CONVERSATION_READ,
-  renameGroup: NO_CONVERSATION_READ,
-  setGroupIcon: NO_CONVERSATION_READ,
-  addParticipant: NO_CONVERSATION_READ,
-  removeParticipant: NO_CONVERSATION_READ,
-  leaveGroup: NO_CONVERSATION_READ,
-  sendAttachment: NO_CONVERSATION_READ,
-  delete: CONVERSATION_READ,
-  pin: CONVERSATION_READ,
-  unpin: CONVERSATION_READ,
-  "list-pins": CONVERSATION_READ,
-  permissions: CONVERSATION_READ,
-  "thread-create": NO_CONVERSATION_READ,
-  "thread-list": CONVERSATION_READ,
-  "thread-reply": NO_CONVERSATION_READ,
-  search: CONVERSATION_READ,
-  sticker: NO_CONVERSATION_READ,
-  "sticker-search": BUNDLED_CURRENT_CONTEXT_CACHE_READ,
-  "member-info": CONVERSATION_READ,
-  "role-info": CONVERSATION_READ,
-  "emoji-list": CONVERSATION_READ,
-  "emoji-upload": NO_CONVERSATION_READ,
-  "sticker-upload": NO_CONVERSATION_READ,
-  "role-add": NO_CONVERSATION_READ,
-  "role-remove": NO_CONVERSATION_READ,
-  "channel-info": CONVERSATION_READ,
-  "channel-list": CONVERSATION_READ,
-  "channel-create": NO_CONVERSATION_READ,
-  "conversation-open": NO_CONVERSATION_READ,
-  "channel-edit": NO_CONVERSATION_READ,
-  "channel-delete": NO_CONVERSATION_READ,
-  "channel-move": NO_CONVERSATION_READ,
-  "category-create": NO_CONVERSATION_READ,
-  "category-edit": NO_CONVERSATION_READ,
-  "category-delete": NO_CONVERSATION_READ,
-  "topic-create": NO_CONVERSATION_READ,
-  "topic-edit": NO_CONVERSATION_READ,
-  "voice-status": CONVERSATION_READ,
-  "event-list": CONVERSATION_READ,
-  "event-create": NO_CONVERSATION_READ,
-  timeout: NO_CONVERSATION_READ,
-  kick: NO_CONVERSATION_READ,
-  ban: NO_CONVERSATION_READ,
-  "set-profile": NO_CONVERSATION_READ,
-  "set-presence": NO_CONVERSATION_READ,
-  "download-file": CONVERSATION_READ,
-  "upload-file": NO_CONVERSATION_READ,
-} as const satisfies Record<ChannelMessageActionName, ChannelMessageActionReadPolicy>;
-
-function resolveChannelMessageActionReadPolicy(
-  action: unknown,
-): ChannelMessageActionReadPolicy | undefined {
-  if (typeof action !== "string" || !Object.hasOwn(CHANNEL_MESSAGE_ACTION_READ_POLICIES, action)) {
-    return undefined;
-  }
-  return CHANNEL_MESSAGE_ACTION_READ_POLICIES[action as ChannelMessageActionName];
-}
 
 type MessageActionReadEnforcement =
   | { kind: "provider-owned"; pluginTrust: "bundled" | "external"; fenced: boolean }
@@ -145,56 +110,87 @@ type MessageActionReadEnforcement =
       pluginTrust: "bundled" | "external";
     };
 
-// Context retrieval only. The broader conversation-read class also contains mutations.
-const FENCED_PROVIDER_READ_ACTIONS: ReadonlySet<string> = new Set<ChannelMessageActionName>([
-  "read",
-  "search",
-  "reactions",
-  "list-pins",
-  "thread-list",
-  "channel-info",
-  "permissions",
-  "member-info",
-  "role-info",
-  "emoji-list",
-  "channel-list",
-  "voice-status",
-  "event-list",
-  "sticker-search",
-  "download-file",
-]);
-
 export function isFencedProviderReadAction(action: string): action is ChannelMessageActionName {
-  return FENCED_PROVIDER_READ_ACTIONS.has(action);
+  return resolveChannelMessageActionFacts(action)?.fencedRead === true;
 }
 
-/** Host admission stays action-specific; a plugin declaration never adds actions. */
-export function isScheduledMessageWriteAction(action: string): action is "channel-edit" {
-  return action === "channel-edit";
+export function isScheduledMessageWriteAction(
+  action: string,
+): action is "channel-edit" | "delete" | "edit" | "pin" | "unpin" {
+  return resolveChannelMessageActionFacts(action)?.scheduledWrite !== undefined;
 }
 
 type ScheduledMessageActionAccess = {
-  kind: "trusted-operator";
   assertCurrent: () => void;
-};
+} & (
+  | { kind: "trusted-operator" }
+  | {
+      kind: "account";
+      channelRequester?: NonNullable<MessageActionAuthorization["scheduled"]>["channelRequester"];
+    }
+);
 
-/** Validates a live scheduled grant's scope; each action consumer owns admission. */
 function resolveScheduledMessageActionAccess(params: {
   authorization?: MessageActionAuthorization;
   action: ChannelMessageActionName;
   channel: string;
+  actionParams: Record<string, unknown>;
+  accountId?: string | null;
 }): ScheduledMessageActionAccess | undefined {
   const authority = params.authorization?.scheduled;
   if (!authority) {
     return undefined;
   }
-  authority.assertCurrent();
-  if (authority.policy.mode !== "trusted") {
+  const assertCurrent = authority.assertSourceCurrent ?? authority.assertCurrent;
+  assertCurrent();
+  const policy = authority.policy;
+  if (policy.mode === "trusted") {
+    return { kind: "trusted-operator", assertCurrent };
+  }
+  const readAccount = scheduledDiscordReadAccount(
+    authority,
+    params.action,
+    params.channel,
+    params.actionParams,
+  );
+  if (
+    !params.accountId ||
+    normalizeAccountId(params.accountId) !== (readAccount ?? policy.ownerAccountId)
+  ) {
     throw new Error(
-      `Scheduled ${params.channel}:${params.action} requires an operator-created job.`,
+      `Scheduled ${params.channel}:${params.action} cannot use another creator account.`,
     );
   }
-  return { kind: "trusted-operator", assertCurrent: authority.assertCurrent };
+  if (readAccount) {
+    return { kind: "account", assertCurrent };
+  }
+  if (params.action === "channel-edit" && normalizeMessageChannel(params.channel) === "discord") {
+    const requester = authority.channelRequester;
+    if (!requester) {
+      throw new Error(
+        "This account-bound automation needs fresh Discord requester authorization for channel-edit. " +
+          "From its original Discord conversation and account, edit it with an explicit toolsAllow cap including message, or recreate it there.",
+      );
+    }
+    if (requester.channel !== "discord" || requester.accountId !== policy.ownerAccountId) {
+      throw new Error(
+        "Scheduled Discord channel-edit requires its authenticated requester account and channel.",
+      );
+    }
+    return { kind: "account", channelRequester: requester, assertCurrent };
+  }
+  const origin = policy.ownerOrigin;
+  if (
+    !origin ||
+    origin.kind === "unknown" ||
+    origin.kind === "control-ui" ||
+    (origin.kind === "external" && normalizeMessageChannel(params.channel) !== origin.channel)
+  ) {
+    throw new Error(
+      `Scheduled ${params.channel}:${params.action} requires matching recorded creator origin.`,
+    );
+  }
+  return { kind: "account", assertCurrent };
 }
 
 function resolveMessageActionReadEnforcement(params: {
@@ -209,8 +205,6 @@ function resolveMessageActionReadEnforcement(params: {
       params.actions?.readAuthorityActions?.includes(params.action) === true &&
       isFencedProviderReadAction(params.action);
     if (params.pluginOrigin === "bundled") {
-      // Bundled admission stays provider-owned, but an opted-in read must use
-      // its registered lifecycle owner rather than an unfenced artifact fallback.
       return { kind: "provider-owned", pluginTrust: "bundled", fenced: fencedReadAction };
     }
     if (params.hasReadAuthority && fencedReadAction) {
@@ -270,7 +264,7 @@ function attachExternalCurrentTargetSibling(params: {
       (!requestedTarget.kind || !normalized.kind || normalized.kind === requestedTarget.kind)
     );
   });
-  if (typeof trustedCurrentTarget !== "string" || !trustedCurrentTarget.trim()) {
+  if (!trustedCurrentTarget) {
     return params.ctx;
   }
   return {
@@ -288,8 +282,6 @@ function canonicalizeExternalExactCurrentTarget(ctx: ChannelMessageActionContext
     (value): value is string => typeof value === "string" && Boolean(value.trim()),
   );
   if (typeof target === "string" && target.trim() && resolvedTarget) {
-    // Authorization used the raw spelling. Plugin execution receives the
-    // resolved destination so it cannot reinterpret an accepted kind alias.
     ctx.params.target = resolvedTarget;
   }
 }
@@ -297,15 +289,20 @@ function canonicalizeExternalExactCurrentTarget(ctx: ChannelMessageActionContext
 function prepareMessageActionReadContext(
   ctx: ChannelMessageActionDispatchContext,
 ): PreparedMessageActionReadContext | undefined {
-  const actionPolicy = resolveChannelMessageActionReadPolicy(ctx.action);
+  const actionPolicy = resolveChannelMessageActionFacts(ctx.action)?.readPolicy;
   if (!actionPolicy) {
     return undefined;
   }
+  assertChannelEnabled(ctx.cfg, normalizeMessageChannel(ctx.channel) ?? ctx.channel);
   const registration = resolveChannelPluginRegistration(ctx.channel);
   if (!registration) {
     return undefined;
   }
   const action = ctx.action as ChannelMessageActionName;
+  const capturedRequestScope =
+    ctx.messageActionAuthorization?.scheduled && isScheduledMessageWriteAction(action)
+      ? getPluginRuntimeGatewayRequestScope()
+      : undefined;
   const authority = registration.captureReadAuthority?.();
   const hasRegistrationAuthority = authority?.() === true;
   const enforcement = resolveMessageActionReadEnforcement({
@@ -322,11 +319,15 @@ function prepareMessageActionReadContext(
           authorization: ctx.messageActionAuthorization,
           action,
           channel: ctx.channel,
+          actionParams: ctx.params,
+          accountId: ctx.accountId,
         })
       : undefined;
   const origin = (
     scheduledAccess
-      ? "direct-operator"
+      ? scheduledAccess.kind === "trusted-operator"
+        ? "direct-operator"
+        : "delegated"
       : normalizeConversationReadInvocationOrigin(ctx.conversationReadOrigin)
   ) as ServerOwnedConversationReadOrigin;
   const { messageActionAuthorization: _authorization, ...pluginContext } = ctx;
@@ -336,15 +337,26 @@ function prepareMessageActionReadContext(
     conversationReadOrigin: origin,
   };
   const assertCallerCurrent = ctx.assertDirectAdapterHandoff;
+  const assertDashboardReadCurrent =
+    enforcement.kind === "provider-owned" &&
+    enforcement.fenced &&
+    !ctx.messageActionAuthorization?.scheduled &&
+    ctx.toolContext === undefined &&
+    ctx.requesterAccountId === undefined
+      ? ctx.messageActionAuthorization?.assertDashboardReadCurrent
+      : undefined;
   const assertReadAuthorityCurrent =
     (origin !== "direct-operator" || scheduledAccess) &&
     enforcement.kind === "provider-owned" &&
     enforcement.fenced
       ? () => {
           assertCallerCurrent?.();
+          assertDashboardReadCurrent?.();
           scheduledAccess?.assertCurrent();
           if (!authority?.()) {
-            throw new Error(`Plugin ${ctx.channel} read authority is no longer active.`);
+            throw new Error(
+              `Plugin ${ctx.channel} was reloaded during the read. Retry the action.`,
+            );
           }
         }
       : undefined;
@@ -355,17 +367,25 @@ function prepareMessageActionReadContext(
     actionPolicy,
     enforcement,
     scheduledAccess,
+    assertDashboardReadCurrent,
     hasRegistrationAuthority,
     assertReadAuthorityCurrent,
     assertAliasAuthorityCurrent: () => {
       assertCallerCurrent?.();
+      assertDashboardReadCurrent?.();
       scheduledAccess?.assertCurrent();
       const current =
         registration.captureReadAuthority && !authority?.()
           ? undefined
-          : resolveChannelPluginRegistration(ctx.channel, { loadedOnly: true });
+          : resolveChannelPluginRegistration(
+              ctx.channel,
+              { loadedOnly: true },
+              capturedRequestScope,
+            );
       if (current?.plugin !== registration.plugin || current.origin !== registration.origin) {
-        throw new Error(`Plugin ${ctx.channel} alias authority is no longer active.`);
+        throw new Error(
+          `Plugin ${ctx.channel} was reloaded during alias resolution. Retry the action.`,
+        );
       }
     },
   };
@@ -395,9 +415,9 @@ type MessageActionConversationReadGateParams = {
   actionPolicy: ChannelMessageActionReadPolicy;
   enforcement: MessageActionReadEnforcement;
   scheduledAccess?: ScheduledMessageActionAccess;
+  assertDashboardReadCurrent?: () => void;
 };
 
-/** The shared host decision before any read-capable plugin callback runs. */
 function resolveMessageActionConversationReadGate(
   params: MessageActionConversationReadGateParams,
 ): CurrentConversationMatch {
@@ -405,11 +425,11 @@ function resolveMessageActionConversationReadGate(
     return true;
   }
   if (params.enforcement.kind === "provider-owned") {
-    // Restore cross-conversation reads, not missing-origin or cross-account authority.
     if (
       params.enforcement.fenced &&
       params.enforcement.pluginTrust === "external" &&
       !params.scheduledAccess &&
+      !params.assertDashboardReadCurrent &&
       (!hasMatchingCurrentProviderContext(params.ctx) ||
         !hasMatchingCurrentAccountContext(params.ctx) ||
         !hasCurrentConversationTarget(params.ctx))
@@ -459,40 +479,68 @@ function enforceMessageActionConversationReadMatch(
 function enforceMessageActionConversationReadGate(
   params: MessageActionConversationReadGateParams,
 ): void {
-  // External pre-resolution admission never invokes bundled alias matchers.
   enforceMessageActionConversationReadMatch(
     params,
     resolveMessageActionConversationReadGate(params) === true,
   );
 }
 
-function prepareScheduledMessageWriteContext(
+async function prepareScheduledMessageWriteContext(
   ctx: ChannelMessageActionDispatchContext,
   prepared: PreparedMessageActionReadContext,
-): ChannelMessageActionContext | undefined {
-  if (
-    prepared.actionContext.action !== "channel-edit" ||
-    !ctx.messageActionAuthorization?.scheduled
-  ) {
+): Promise<ChannelMessageActionContext | undefined> {
+  const action = prepared.actionContext.action;
+  const policy = resolveChannelMessageActionFacts(action)?.scheduledWrite;
+  if (!policy || !ctx.messageActionAuthorization?.scheduled) {
     return undefined;
   }
   const accountId =
     ctx.accountId ?? resolveChannelDefaultAccountId({ plugin: prepared.plugin, cfg: ctx.cfg });
   const access = resolveScheduledMessageActionAccess({
     authorization: ctx.messageActionAuthorization,
-    action: prepared.actionContext.action,
+    action,
     channel: ctx.channel,
+    actionParams: ctx.params,
+    accountId,
   });
-  if (access?.kind !== "trusted-operator") {
+  if (!access) {
+    return undefined;
+  }
+  const channelRequester = access.kind === "account" ? access.channelRequester : undefined;
+  if (policy === "operator" && access.kind !== "trusted-operator" && !channelRequester) {
     throw new Error(
-      `Scheduled ${ctx.channel}:channel-edit requires a job authorized by an operator. Account jobs cannot inherit operator administration.`,
+      operatorRefusalText(
+        "automation-channel-settings",
+        `edit the ${prepared.plugin.meta.label} channel`,
+      ),
     );
+  }
+  if (policy === "provider") {
+    const providerGates = prepared.plugin.actions?.providerOwnedReadGates;
+    if (providerGates !== true && !providerGates?.includes(action)) {
+      throw new Error(
+        `Scheduled ${ctx.channel}:${action} requires provider-owned target authorization.`,
+      );
+    }
   }
   return prepareMessageActionWriteAuthority({
     context: {
       ...prepared.actionContext,
       accountId,
-      senderIsOwner: true,
+      ...(channelRequester
+        ? {
+            requesterAccountId: channelRequester.accountId,
+            requesterSenderId: channelRequester.senderId,
+            senderIsOwner: false,
+            toolContext: undefined,
+          }
+        : { senderIsOwner: policy === "operator" ? true : prepared.actionContext.senderIsOwner }),
+      conversationReadOrigin:
+        policy === "operator"
+          ? prepared.actionContext.conversationReadOrigin
+          : access.kind === "trusted-operator"
+            ? "direct-operator"
+            : "delegated",
       assertDirectAdapterHandoff: prepared.assertAliasAuthorityCurrent,
     },
     plugin: prepared.plugin,
@@ -501,17 +549,16 @@ function prepareScheduledMessageWriteContext(
   });
 }
 
-/** Admit provider preparation before resolving an external target. */
-export function prepareExternalMessageActionTargetForResolution(
+export async function prepareExternalMessageActionTargetForResolution(
   ctx: ChannelMessageActionDispatchContext,
-): {
+): Promise<{
   params: Record<string, unknown>;
   accountId?: string | null;
   assertReadAuthorityCurrent?: () => void;
   assertTargetAuthorityCurrent?: () => void;
-} {
+}> {
   const prepared = prepareMessageActionReadContext(ctx);
-  const scheduledWrite = prepared && prepareScheduledMessageWriteContext(ctx, prepared);
+  const scheduledWrite = prepared && (await prepareScheduledMessageWriteContext(ctx, prepared));
   if (scheduledWrite) {
     return {
       params: ctx.params,
@@ -530,8 +577,6 @@ export function prepareExternalMessageActionTargetForResolution(
   if (!isExternalDelegatedMessageActionRead(prepared)) {
     return { params: ctx.params };
   }
-  // External target resolution can execute plugin directory/provider lookups.
-  // Establish exact-current authority before that boundary, then recheck at dispatch.
   const authorizedActionContext = attachExternalCurrentTargetSibling({
     ctx: prepared.actionContext,
     ...prepared,
@@ -543,13 +588,10 @@ export function prepareExternalMessageActionTargetForResolution(
   return { params: authorizedActionContext.params };
 }
 
-/** Defers delegated external target interpretation to the attested Gateway boundary. */
 export function shouldDeferExternalMessageActionTargetResolution(
   ctx: ChannelMessageActionDispatchContext,
 ): boolean {
   const prepared = prepareMessageActionReadContext(ctx);
-  // Scheduled writers and official reads wait for the Gateway's attested
-  // requester and live registry before any alias lookup.
   return (
     isExternalDelegatedMessageActionRead(prepared) ||
     Boolean(prepared?.assertReadAuthorityCurrent) ||
@@ -561,28 +603,30 @@ export function shouldDeferExternalMessageActionTargetResolution(
   );
 }
 
-function requiresTrustedRequesterSender(
-  ctx: ChannelMessageActionContext,
-  plugin: ChannelPlugin,
-): boolean {
-  return Boolean(
-    plugin?.actions?.requiresTrustedRequesterSender?.({
-      action: ctx.action,
-      toolContext: ctx.toolContext,
-    }),
-  );
-}
-
-/**
- * Runs a channel message action if the target plugin supports it.
- */
 export async function dispatchChannelMessageAction(
-  ctx: ChannelMessageActionDispatchContext,
+  dispatchCtx: ChannelMessageActionDispatchContext,
 ): Promise<AgentToolResult<unknown> | null> {
+  const params = stampAgentControls(dispatchCtx.params);
+  if (
+    dispatchCtx.action === "thread-reply" &&
+    typeof params.caption === "string" &&
+    params.caption
+  ) {
+    params.caption = stripPlainTextToolCallBlocks(
+      stripUnsupportedCitationControlMarkers(params.caption),
+      { resolveProtectedRanges: findCodeRegions },
+    );
+  }
+  const ctx = { ...dispatchCtx, params };
   const prepared = prepareMessageActionReadContext(ctx);
   if (!prepared) {
     return null;
   }
+  const scheduledWrite =
+    ctx.messageActionAuthorization?.scheduled &&
+    isScheduledMessageWriteAction(prepared.actionContext.action)
+      ? await prepareScheduledMessageWriteContext(ctx, prepared)
+      : undefined;
   const run = (actionContext: ChannelMessageActionContext) =>
     withChannelReadAuthority(prepared.assertReadAuthorityCurrent, async () => {
       const { plugin } = prepared;
@@ -598,7 +642,11 @@ export async function dispatchChannelMessageAction(
         ctx: authorizedActionContext,
         ...prepared,
       };
-      const match = resolveMessageActionConversationReadGate(gateParams);
+      const match =
+        scheduledWrite &&
+        resolveChannelMessageActionFacts(actionContext.action)?.scheduledWrite === "provider"
+          ? true
+          : resolveMessageActionConversationReadGate(gateParams);
       let matches: boolean;
       if (typeof match === "function") {
         prepared.assertAliasAuthorityCurrent();
@@ -608,34 +656,53 @@ export async function dispatchChannelMessageAction(
         matches = match;
       }
       enforceMessageActionConversationReadMatch(gateParams, matches);
-      // Some plugin actions depend on the sender identity to enforce channel-local
-      // trust. Reject tool-driven calls before invoking the action without it.
       if (
-        requiresTrustedRequesterSender(authorizedActionContext, plugin) &&
+        plugin.actions?.requiresTrustedRequesterSender?.({
+          action: authorizedActionContext.action,
+          toolContext: authorizedActionContext.toolContext,
+        }) &&
         !authorizedActionContext.requesterSenderId?.trim()
       ) {
         throw new Error(
           `Trusted sender identity is required for ${authorizedActionContext.channel}:${authorizedActionContext.action} in tool-driven contexts.`,
         );
       }
-      // `handleAction` may be broad; `supportsAction` lets plugins cheaply decline
-      // action names before the dispatcher enters channel-specific behavior.
       if (
         actions.supportsAction &&
         !actions.supportsAction({ action: authorizedActionContext.action })
       ) {
         return null;
       }
-      authorizedActionContext.assertDirectAdapterHandoff?.();
+      try {
+        await authorizedActionContext.onPlatformSendDispatch?.();
+      } catch (error) {
+        assertOutboundHandoffCurrent(authorizedActionContext.assertDirectAdapterHandoff);
+        throw error;
+      }
+      assertOutboundHandoffCurrent(authorizedActionContext.assertDirectAdapterHandoff);
       prepared.assertReadAuthorityCurrent?.();
       if (typeof match === "function") {
         prepared.assertAliasAuthorityCurrent();
       }
       return await actions.handleAction(authorizedActionContext);
     });
-  const scheduledWrite = prepareScheduledMessageWriteContext(ctx, prepared);
   if (!scheduledWrite) {
     return await run(prepared.actionContext);
   }
-  return await withMessageActionWriteAuthority({ context: scheduledWrite, run });
+  const context = scheduledWrite;
+  let open = true;
+  const assertCurrent = () => {
+    if (!open) {
+      throw new Error(
+        `Scheduled ${context.channel}:${context.action} invocation ended. Retry the action.`,
+      );
+    }
+    context.assertDirectAdapterHandoff?.();
+  };
+  try {
+    assertCurrent();
+    return await run({ ...context, assertDirectAdapterHandoff: assertCurrent });
+  } finally {
+    open = false;
+  }
 }

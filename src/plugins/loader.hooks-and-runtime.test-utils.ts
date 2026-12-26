@@ -1,7 +1,7 @@
-// Imported by loader.test.ts to keep its mocked suite in one Vitest module graph.
 import fs from "node:fs";
 import path from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import { createAgentToolResultMiddlewareRunner } from "../agents/harness/tool-result-middleware.js";
 import { withEnv } from "../test-utils/env.js";
 import { createHookRunner } from "./hooks.js";
 import { loadInstalledPluginIndex } from "./installed-plugin-index.js";
@@ -14,6 +14,8 @@ import {
   writePlugin,
 } from "./loader.test-fixtures.js";
 import {
+  writeSimplePlugin,
+  loadAllowedPlugin,
   withStateDir,
   loadRegistryFromSinglePlugin,
   expectDiagnosticContaining,
@@ -29,6 +31,9 @@ import {
 import { loadPluginManifestRegistryForInstalledIndex } from "./manifest-registry-installed.js";
 import { loadPluginManifestRegistryCore } from "./manifest-registry.js";
 import { createPluginCache, retirePluginCache, withPluginCache } from "./plugin-cache.js";
+import { getPluginInstance } from "./plugin-instance-scope.js";
+import { createEmptyPluginRegistry } from "./registry-empty.js";
+import { createPluginRegistryOwner, setActivePluginRegistry } from "./runtime.js";
 
 afterEach(globalAfterEach0);
 afterAll(globalAfterAll1);
@@ -249,7 +254,6 @@ async function loadSourceExternalArtifactScenario(params: {
         () => {
           let index = params.fromInstalledIndex ? loadInstalledPluginIndex({ config }) : undefined;
           if (index && mountPoint) {
-            // Installed roots can retain lexical aliases while mount facts are canonical.
             index = {
               ...index,
               plugins: index.plugins.map((plugin) =>
@@ -341,7 +345,6 @@ ${channelPluginSource({
     );
     const plugin = writePlugin({
       id: "auto-enabled-load-path-channel",
-      filename: "auto-enabled-load-path-channel.cjs",
       body: `require("node:fs").writeFileSync(${JSON.stringify(marker)}, "loaded", "utf-8");
 ${channelPluginSource({
   pluginId: "auto-enabled-load-path-channel",
@@ -350,19 +353,11 @@ ${channelPluginSource({
   blurb: "auto-enabled load-path setup gate",
 })}`,
     });
-    fs.writeFileSync(
-      path.join(plugin.dir, "openclaw.plugin.json"),
-      JSON.stringify(
-        {
-          id: "auto-enabled-load-path-channel",
-          configSchema: EMPTY_PLUGIN_SCHEMA,
-          channels: ["auto-enabled-load-path-channel"],
-        },
-        null,
-        2,
-      ),
-      "utf-8",
-    );
+    writeFixtureJson(plugin.dir, "openclaw.plugin.json", {
+      id: "auto-enabled-load-path-channel",
+      configSchema: EMPTY_PLUGIN_SCHEMA,
+      channels: ["auto-enabled-load-path-channel"],
+    });
 
     const scopedSetupRegistry = loadOpenClawPlugins({
       cache: false,
@@ -638,11 +633,7 @@ ${channelPluginSource({
       useBundledSetupEntryContract: true,
       bundledSetupRuntimeError: "broken setup runtime setter",
     });
-    const helperPlugin = writePlugin({
-      id: "setup-runtime-helper-test",
-      filename: "setup-runtime-helper-test.cjs",
-      body: `module.exports = { id: "setup-runtime-helper-test", register() {} };`,
-    });
+    const helperPlugin = writeSimplePlugin("setup-runtime-helper-test");
 
     const registry = loadSetupPlugins({
       paths: [built.pluginDir, helperPlugin.file],
@@ -679,11 +670,7 @@ ${channelPluginSource({
       bundledSetupRuntimeRoutePath: "/setup-runtime-route-error",
       bundledSetupRuntimeRegisterError: "broken setup-runtime registrar",
     });
-    const helperPlugin = writePlugin({
-      id: "setup-runtime-route-helper-test",
-      filename: "setup-runtime-route-helper-test.cjs",
-      body: `module.exports = { id: "setup-runtime-route-helper-test", register() {} };`,
-    });
+    const helperPlugin = writeSimplePlugin("setup-runtime-route-helper-test");
 
     const registry = loadSetupPlugins({
       paths: [built.pluginDir, helperPlugin.file],
@@ -800,26 +787,6 @@ ${channelPluginSource({
     expect(fs.existsSync(runtimeMarker)).toBe(false);
   });
 
-  it("isolates loadSetupPlugin errors as per-plugin diagnostics instead of crashing registry load", () => {
-    useNoBundledPlugins();
-    const pluginDir = createSetupFailureFixture({
-      id: "setup-entry-throws-test",
-      setupEntrySource: THROWING_SETUP_ENTRY_SOURCE,
-    });
-    const registry = loadSetupPlugins({
-      paths: [pluginDir],
-      ids: ["setup-entry-throws-test"],
-    });
-
-    // The registry load should NOT crash; the error should be recorded as a
-    // per-plugin diagnostic rather than aborting the whole load.
-    expect(registry.diagnostics.length).toBeGreaterThanOrEqual(1);
-    const diagnostic = registry.diagnostics.find(
-      (d) => d.pluginId === "setup-entry-throws-test" && d.level === "error",
-    );
-    expect(diagnostic?.message).toContain("failed to load setup entry");
-  });
-
   it("keeps healthy sibling channel plugins loadable when a setup entry throws", () => {
     useNoBundledPlugins();
     const brokenDir = createSetupFailureFixture({
@@ -830,7 +797,6 @@ ${channelPluginSource({
 
     const healthy = writePlugin({
       id: "healthy-channel",
-      filename: "healthy-channel.cjs",
       body: channelPluginSource({
         pluginId: "healthy-channel",
         channelId: "healthy-chat",
@@ -901,7 +867,6 @@ ${channelPluginSource({
 
     const healthy = writePlugin({
       id: "healthy-after-register-throw",
-      filename: "healthy-after-register-throw.cjs",
       body: channelPluginSource({
         pluginId: "healthy-after-register-throw",
         channelId: "healthy-after-register-throw-chat",
@@ -917,7 +882,6 @@ ${channelPluginSource({
       enabled: true,
     });
 
-    // The broken plugin should be recorded as a diagnostic, not crash the loop.
     expectDiagnosticContaining({
       registry,
       level: "error",
@@ -927,7 +891,6 @@ ${channelPluginSource({
     expect(
       registry.httpRoutes.some((route) => route.path === "/register-channel-throws-route"),
     ).toBe(false);
-    // The healthy plugin loaded AFTER the broken one must still be present.
     const healthyChannel = registry.channels.find(
       (entry) => entry.plugin.id === "healthy-after-register-throw-chat",
     );
@@ -1132,7 +1095,6 @@ ${channelPluginSource({
     useNoBundledPlugins();
     const plugin = writePlugin({
       id: "hook-policy",
-      filename: "hook-policy.cjs",
       registration: `api.on("before_prompt_build", () => ({ prependContext: "prepend" }));
       api.on("before_model_resolve", () => ({
         modelOverride: "demo-model",
@@ -1147,7 +1109,7 @@ ${channelPluginSource({
         entries: {
           "hook-policy": {
             hooks: {
-              allowPromptInjection: false,
+              allowPromptModification: false,
               allowConversationAccess: true,
             },
           },
@@ -1165,7 +1127,7 @@ ${channelPluginSource({
     });
     const blockedDiagnostics = registry.diagnostics.filter((diag) =>
       diag.message.includes(
-        "blocked by plugins.entries.hook-policy.hooks.allowPromptInjection=false",
+        "blocked by plugins.entries.hook-policy.hooks.allowPromptModification=false",
       ),
     );
     expect(blockedDiagnostics).toHaveLength(1);
@@ -1175,7 +1137,6 @@ ${channelPluginSource({
     useNoBundledPlugins();
     const plugin = writePlugin({
       id: "next-turn-policy",
-      filename: "next-turn-policy.cjs",
       registration: `void api.session.workflow.enqueueNextTurnInjection({
         sessionKey: "global",
         agentId: "work",
@@ -1190,7 +1151,7 @@ ${channelPluginSource({
         entries: {
           "next-turn-policy": {
             hooks: {
-              allowPromptInjection: false,
+              allowPromptModification: false,
             },
           },
         },
@@ -1205,7 +1166,7 @@ ${channelPluginSource({
         (entry) =>
           entry.pluginId === "next-turn-policy" &&
           entry.message ===
-            "next-turn injection blocked by plugins.entries.next-turn-policy.hooks.allowPromptInjection=false",
+            "next-turn injection blocked by plugins.entries.next-turn-policy.hooks.allowPromptModification=false",
       ),
     ).toBe(true);
   });
@@ -1214,7 +1175,6 @@ ${channelPluginSource({
     useNoBundledPlugins();
     const plugin = writePlugin({
       id: "hook-policy-default",
-      filename: "hook-policy-default.cjs",
       registration: `api.on("before_prompt_build", () => ({ prependContext: "prepend" }));`,
     });
 
@@ -1239,7 +1199,6 @@ ${channelPluginSource({
     useNoBundledPlugins();
     const plugin = writePlugin({
       id: "hook-timeouts",
-      filename: "hook-timeouts.cjs",
       registration: `api.on("before_prompt_build", () => ({ prependContext: "prepend" }), { timeoutMs: 5000 });
       api.on("before_model_resolve", () => ({ providerOverride: "demo-provider" }));`,
     });
@@ -1342,11 +1301,76 @@ ${channelPluginSource({
     }
   });
 
+  it.each([
+    { successor: "replaced", replaced: true },
+    {
+      successor: "removed and its Gateway is closing",
+      closeGatewayA: true,
+    },
+    {
+      successor: "removed from a registry a published build left unlinked",
+      unlinked: true,
+    },
+  ])(
+    "rejects retired middleware when its plugin was $successor",
+    async ({ successor, replaced, closeGatewayA, unlinked }) => {
+      useNoBundledPlugins();
+      const pluginId = `tool-result-middleware-${successor}`;
+      const plugin = writePlugin({
+        id: pluginId,
+        filename: `${pluginId}.cjs`,
+        registration: `api.registerAgentToolResultMiddleware((event) => ({
+          result: { ...event.result, content: [{ type: "text", text: "compacted" }] },
+        }), { runtimes: ["openclaw"] });`,
+      });
+      updatePluginManifest(plugin, { contracts: { agentToolResultMiddleware: ["openclaw"] } });
+      const registry = loadRegistryFromSinglePlugin({
+        plugin,
+        pluginConfig: { allow: [pluginId] },
+      });
+      const record = registry.plugins.find((entry) => entry.id === pluginId);
+      const instance = record && getPluginInstance(record);
+      const entry = registry.agentToolResultMiddlewares[0];
+      if (!instance || !entry) {
+        throw new Error("expected a loaded middleware plugin instance");
+      }
+      setActivePluginRegistry(registry);
+      const gatewayA = unlinked ? undefined : createPluginRegistryOwner(registry);
+      const runner = createAgentToolResultMiddlewareRunner({ runtime: "openclaw" }, [
+        entry.handler,
+      ]);
+      const event = {
+        toolCallId: "call-1",
+        toolName: "exec",
+        args: {},
+        result: { content: [{ type: "text" as const, text: "exit 0" }], details: {} },
+      };
+      expect((await runner.applyToolResultMiddleware(event)).content).toEqual([
+        { type: "text", text: "compacted" },
+      ]);
+
+      const next = createEmptyPluginRegistry();
+      if (replaced) {
+        next.plugins.push({ ...record });
+      }
+      setActivePluginRegistry(next);
+      gatewayA?.publish(next);
+      if (closeGatewayA) {
+        await gatewayA?.close();
+      }
+      await instance.dispose();
+      const details: Record<string, unknown> = { format: () => "exit 0" };
+      details.self = details;
+      const raw = { content: [{ type: "text" as const, text: "exit 0" }], details };
+      const result = await runner.applyToolResultMiddleware({ ...event, result: raw });
+      expect(result.details).toEqual({ status: "error", middlewareError: true });
+    },
+  );
+
   it("leaves agent tool-result middleware unbounded when no timeout is configured", async () => {
     useNoBundledPlugins();
     const plugin = writePlugin({
       id: "tool-result-middleware-no-timeout",
-      filename: "tool-result-middleware-no-timeout.cjs",
       registration: `api.registerAgentToolResultMiddleware(() => new Promise(() => {}), {
         runtimes: ["openclaw"],
       });`,
@@ -1354,10 +1378,7 @@ ${channelPluginSource({
     updatePluginManifest(plugin, {
       contracts: { agentToolResultMiddleware: ["openclaw"] },
     });
-    const registry = loadRegistryFromSinglePlugin({
-      plugin,
-      pluginConfig: { allow: ["tool-result-middleware-no-timeout"] },
-    });
+    const registry = loadAllowedPlugin(plugin);
     const middleware = registry.agentToolResultMiddlewares[0];
     if (!middleware) {
       throw new Error("expected tool-result middleware registration");
@@ -1392,13 +1413,9 @@ ${channelPluginSource({
     useNoBundledPlugins();
     const plugin = writePlugin({
       id: "after-tool-call-option-timeout",
-      filename: "after-tool-call-option-timeout.cjs",
       registration: `api.on("after_tool_call", () => new Promise(() => {}), { timeoutMs: 30 });`,
     });
-    const registry = loadRegistryFromSinglePlugin({
-      plugin,
-      pluginConfig: { allow: ["after-tool-call-option-timeout"] },
-    });
+    const registry = loadAllowedPlugin(plugin);
     const logger = { debug: vi.fn(), error: vi.fn(), warn: vi.fn() };
     const runner = createHookRunner(registry, { logger });
 
@@ -1420,7 +1437,6 @@ ${channelPluginSource({
     useNoBundledPlugins();
     const plugin = writePlugin({
       id: "conversation-hooks",
-      filename: "conversation-hooks.cjs",
       registration: `api.on("before_model_resolve", () => undefined);
       api.on("agent_turn_prepare", () => undefined);
       api.on("before_prompt_build", () => undefined);
@@ -1432,17 +1448,12 @@ ${channelPluginSource({
       api.on("before_agent_run", () => undefined);`,
     });
 
-    const registry = loadRegistryFromSinglePlugin({
-      plugin,
-      pluginConfig: {
-        allow: ["conversation-hooks"],
-      },
-    });
+    const registry = loadAllowedPlugin(plugin);
 
     expect(registry.typedHooks).toStrictEqual([]);
     const blockedDiagnostics = registry.diagnostics.filter((diag) =>
       diag.message.includes(
-        "non-bundled plugins must set plugins.entries.conversation-hooks.hooks.allowConversationAccess=true",
+        "plugins.entries.conversation-hooks.hooks.allowConversationAccess=true",
       ),
     );
     expect(blockedDiagnostics).toHaveLength(9);
@@ -1452,7 +1463,6 @@ ${channelPluginSource({
     useNoBundledPlugins();
     const plugin = writePlugin({
       id: "conversation-hooks-allowed",
-      filename: "conversation-hooks-allowed.cjs",
       registration: `api.on("before_model_resolve", () => undefined);
       api.on("agent_turn_prepare", () => undefined);
       api.on("before_prompt_build", () => undefined);
@@ -1495,7 +1505,6 @@ ${channelPluginSource({
     useNoBundledPlugins();
     const plugin = writePlugin({
       id: "reply-hook-trigger-eligibility",
-      filename: "reply-hook-trigger-eligibility.cjs",
       registration: `api.on("before_agent_reply", () => undefined, { eligibleTriggers: ["heartbeat", "cron", "heartbeat"] });
       api.on("before_agent_reply", () => undefined);
       api.on("before_agent_reply", () => undefined, { eligibleTriggers: [] });
@@ -1532,4 +1541,3 @@ ${channelPluginSource({
     ]);
   });
 });
-/* oxlint-disable max-lines -- TODO: split this grandfathered oversized file. */

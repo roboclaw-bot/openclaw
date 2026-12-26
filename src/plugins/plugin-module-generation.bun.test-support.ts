@@ -36,14 +36,14 @@ function write(value: string) {
   fs.writeFileSync(path.join(root, "extra.ts"), `export const value = ${JSON.stringify(value)};`);
 }
 
-function createInstance(rootDir = root, standalone = false) {
+function createInstance(rootDir = root, standalone = false, entry = "index.ts") {
   const instance = new PluginInstance("bun-generation-fixture");
   instances.push(instance);
   cleanups.set(instance, 0);
   instance.lifecycle.onDispose(() => {
     cleanups.set(instance, cleanups.get(instance)! + 1);
   });
-  const source = path.join(rootDir, "index.ts");
+  const source = path.join(rootDir, entry);
   withPluginCache(createPluginCache(), () =>
     bindPluginInstanceModuleLoader({ instance, origin: "config", source, rootDir, standalone }),
   );
@@ -99,11 +99,43 @@ try {
   supportsBareOnResolve =
     ((await import(bareOnResolveProbe)) as { supported?: boolean }).supported === true &&
     sawBareOnResolve;
-} catch {
-  // Remove this capability gate after oven-sh/bun#42939 ships in Bun.
-}
+} catch {}
 
 try {
+  const previousJsx = process.env.JITI_JSX;
+  process.env.JITI_JSX = "1";
+  try {
+    for (const extension of ["tsx", "mtsx", "ctsx"]) {
+      const entry = `index.${extension}`;
+      const directory = fixture(`jsx-${extension}`, {
+        [entry]: `import { helper } from './helper.jsx';
+          const React = { createElement: (tag: string, props: { label: string }) => [tag, props.label] };
+          export const value = [<demo label="ready" />, helper];`,
+        "helper.jsx": `const React = { createElement: (tag, props) => [tag, props.label] };
+          export const helper = <helper label="ready" />;`,
+      });
+      const instance = createInstance(directory, false, entry);
+      const loaded = instance.loadModule(path.join(directory, entry)) as { value: string[][] };
+      assert.ok(Array.isArray(loaded.value), extension);
+      assert.ok(loaded.value.every(Array.isArray), extension);
+      assert.deepEqual(
+        Array.from(loaded.value, (row) => Array.from(row)),
+        [
+          ["demo", "ready"],
+          ["helper", "ready"],
+        ],
+        extension,
+      );
+      assert.deepEqual(await instance.dispose(), { errors: [] });
+    }
+  } finally {
+    if (previousJsx === undefined) {
+      delete process.env.JITI_JSX;
+    } else {
+      process.env.JITI_JSX = previousJsx;
+    }
+  }
+
   write("before");
   fs.linkSync(path.join(root, "helper.ts"), path.join(root, "hardlinked.ts"));
   const first = load();
@@ -121,7 +153,6 @@ try {
   assert.throws(() => first.instance.loadModule(path.join(root, "hardlinked.ts")), /hardlinked/);
   retained = first.instance.retainConsumer();
 
-  // Reload prepares the replacement before retiring the existing instance.
   write("after");
   const second = load();
   assert.equal(second.entry.value, "after", "reload must evaluate the edited entry");
@@ -142,14 +173,35 @@ try {
   assert.equal(second.entry.read(), "after", "old disposal must preserve the replacement");
   assert.deepEqual(await second.instance.dispose(), { errors: [] });
 
+  const sharedUrlRoot = fixture("shared-file-url", {
+    "shared/value.ts": "export const value = 'before';",
+  });
+  const sharedValue = path.join(sharedUrlRoot, "shared/value.ts");
+  const sharedUrlPlugin = path.join(sharedUrlRoot, "plugin");
+  fs.mkdirSync(sharedUrlPlugin);
+  fs.writeFileSync(
+    path.join(sharedUrlPlugin, "index.ts"),
+    `export { value } from ${JSON.stringify(pathToFileURL(sharedValue).href)};
+     export const load = (specifier: string) => import(specifier);`,
+  );
+  for (const value of ["before", "after"]) {
+    fs.writeFileSync(sharedValue, `export const value = ${JSON.stringify(value)};`);
+    const instance = createInstance(sharedUrlPlugin, true);
+    const entry = instance.loadModule(path.join(sharedUrlPlugin, "index.ts")) as { value: string };
+    assert.equal(entry.value, value, "reload must evaluate a shared module imported by file URL");
+    assert.deepEqual(await instance.dispose(), { errors: [] });
+  }
+
   const modes = ["async", "sync", "native"] as const;
-  for (const firstMode of modes) {
+  for (const [firstMode, choice] of [
+    ["async", { bun: "./bun.cjs", require: "./require.cjs", import: "./import.mjs" }],
+    ["sync", { bun: "./bun.cjs", default: { require: "./require.cjs", default: "./import.mjs" } }],
+    ["native", [{ bun: "./bun.cjs", import: "./import.mjs", default: "./require.cjs" }]],
+  ] as const) {
     const directory = fixture(`maps-${firstMode}`, {
       "package.json": JSON.stringify({
         type: "module",
-        imports: {
-          "#choice": { bun: "./bun.cjs", require: "./require.cjs", import: "./import.mjs" },
-        },
+        imports: { "#choice": choice },
       }),
       "index.ts": `import { createRequire } from 'node:module';
         const native = createRequire(import.meta.url);
@@ -178,7 +230,11 @@ try {
     for (const mode of [firstMode, ...modes.filter((candidate) => candidate !== firstMode)]) {
       results[mode] = await entry.read[mode]("#choice");
     }
-    assert.deepEqual(results, { async: "import", sync: "require", native: "bun" });
+    assert.deepEqual(
+      results,
+      { async: "import", sync: "require", native: "bun" },
+      `#choice with ${firstMode} first`,
+    );
     assert.deepEqual(await instance.dispose(), { errors: [] });
   }
 
@@ -237,6 +293,12 @@ try {
           "node-addons": "./addon.mjs?runtime=addon",
           bun: "./bun.mjs?runtime=bun",
         },
+        ...(process.platform === "win32"
+          ? {}
+          : {
+              "./query": "./identity.mjs?literal.mjs?x",
+              "./literal": "./identity.mjs%3Fliteral.mjs?x",
+            }),
       },
     });
   const conditionalDependency = fixture("conditional-link-dependency", {
@@ -246,6 +308,13 @@ try {
     "addon.mjs": "export const value = import.meta.url.endsWith('?runtime=addon') ? 50 : 0;",
     "custom.mjs": "export const value = import.meta.url.endsWith('?runtime=custom') ? 51 : 0;",
     "import.mjs": "export const value = 0;",
+    ...(process.platform === "win32"
+      ? {}
+      : {
+          "identity.mjs":
+            "export const value = import.meta.url.endsWith('?literal.mjs?x') ? 53 : 0;",
+          "identity.mjs?literal.mjs": "export const value = 54;",
+        }),
   });
   const linkedRoot = fixture("dependency-link", {
     "package.json": JSON.stringify({
@@ -288,6 +357,13 @@ try {
   if (supportsBareOnResolve) {
     assert.equal(await bridge.read("conditional-link-dependency"), 51);
     assert.equal(await bridge.read("conditional-link-dependency/addon"), 50);
+    if (process.platform !== "win32") {
+      assert.equal(await bridge.read("conditional-link-dependency/query"), 53);
+      await assert.rejects(
+        bridge.read("conditional-link-dependency/literal"),
+        /Bun cannot resolve plugin module URL/,
+      );
+    }
     fs.writeFileSync(
       path.join(conditionalDependency, "package.json"),
       conditionalManifest("./replacement.mjs?runtime=replacement"),

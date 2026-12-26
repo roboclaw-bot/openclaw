@@ -5,6 +5,7 @@ import {
   type CodeModeValueRetention,
 } from "./code-mode-json.js";
 import { createCodeModeResultReference } from "./code-mode-result-preview.js";
+import { disposeCodeModeSessionStore } from "./code-mode-session-store.js";
 import type { CodeModeConfig } from "./code-mode-worker-types.js";
 import { ToolInputError } from "./tool-input-error.js";
 import type { ToolSearchCatalogRef, ToolSearchToolContext } from "./tool-search-types.js";
@@ -18,24 +19,22 @@ type ResultsStore = {
   close: () => void;
 };
 
-// The existing admitted catalog owns these data, independently of cell VMs.
 const stores = new WeakMap<ToolSearchCatalogRef, ResultsStore>();
 const MAX_RESULTS = 64;
 
 export function disposeCodeModeResults(owner: ToolSearchCatalogRef): void {
   stores.get(owner)?.close();
+  disposeCodeModeSessionStore(owner);
 }
 
 export type CodeModeResultsAccess = ReturnType<typeof createCodeModeResultsAccess>;
 
-/** Capture cell authority now; never let an old cell adopt a replacement catalog. */
 export function createCodeModeResultsAccess(
   ctx: ToolSearchToolContext,
   config: Pick<CodeModeConfig, "memoryLimitBytes" | "maxSnapshotBytes">,
 ) {
   const owner = ctx.catalogRef;
   const catalog = owner?.current;
-  const entries = catalog?.entries;
   const scope = JSON.stringify([
     ctx.agentId,
     ctx.runId,
@@ -44,12 +43,35 @@ export function createCodeModeResultsAccess(
     catalog?.counterScope,
   ]);
   const maxBytes = Math.min(config.memoryLimitBytes, config.maxSnapshotBytes);
-  const currentStore = (create = false): ResultsStore => {
+  let initialStore = owner ? stores.get(owner) : undefined;
+  if (owner && catalog && !initialStore && !ctx.abortSignal?.aborted) {
+    const signal = ctx.abortSignal;
+    const created: ResultsStore = {
+      scope,
+      maxBytes,
+      bytes: 0,
+      entries: new Map(),
+      close: () => {
+        created.entries.clear();
+        created.bytes = 0;
+        signal?.removeEventListener("abort", created.close);
+        if (stores.get(owner) === created) {
+          stores.delete(owner);
+        }
+      },
+    };
+    stores.set(owner, created);
+    signal?.addEventListener("abort", created.close, { once: true });
+    initialStore = created;
+  }
+  const capturedStore = initialStore;
+  const currentStore = (): ResultsStore => {
     ctx.abortSignal?.throwIfAborted();
     if (
       !owner?.current ||
+      !capturedStore ||
       owner.current.counterScope !== catalog?.counterScope ||
-      owner.current.entries !== entries
+      stores.get(owner) !== capturedStore
     ) {
       throw new ToolInputError(
         "Code Mode results are unavailable after the run catalog changed or closed.",
@@ -62,36 +84,10 @@ export function createCodeModeResultsAccess(
       ctx.sessionKey,
       owner.current.counterScope,
     ]);
-    let store = stores.get(owner);
-    if (currentScope !== scope || (store && store.scope !== scope)) {
+    if (currentScope !== scope || capturedStore.scope !== scope) {
       throw new ToolInputError("Code Mode results belong to a different run or session.");
     }
-    if (!store && create) {
-      const signal = ctx.abortSignal;
-      const created: ResultsStore = {
-        scope,
-        maxBytes,
-        bytes: 0,
-        entries: new Map(),
-        close: () => {
-          created.entries.clear();
-          created.bytes = 0;
-          signal?.removeEventListener("abort", created.close);
-          if (stores.get(owner) === created) {
-            stores.delete(owner);
-          }
-        },
-      };
-      stores.set(owner, created);
-      signal?.addEventListener("abort", created.close, { once: true });
-      store = created;
-    }
-    if (!store) {
-      throw new ToolInputError(
-        "Code Mode result is unavailable or expired; fetch fresh data if needed.",
-      );
-    }
-    return store;
+    return capturedStore;
   };
   const find = (id: unknown) => {
     if (typeof id !== "string" || !id) {
@@ -108,7 +104,7 @@ export function createCodeModeResultsAccess(
   };
   const retainJson = (json: string, networkContent: boolean): CodeModeValueRetention => {
     const bytes = Buffer.byteLength(json, "utf8");
-    const store = currentStore(true);
+    const store = currentStore();
     const allowance = Math.min(store.maxBytes, maxBytes);
     if (bytes > allowance) {
       return { reason: "Not retained: result exceeds the data allowance. Return less data." };
@@ -119,8 +115,6 @@ export function createCodeModeResultsAccess(
           "Not retained: result-store capacity exceeded. Delete references or return less data.",
       };
     }
-    // Admission precedes a detached parse. The worker's normalized JSON string
-    // moves into the existing store without another full serialization.
     const id = `result_${randomUUID()}`;
     const reference = createCodeModeResultReference(id, json, JSON.parse(json) as unknown);
     store.entries.set(id, { json, bytes, networkContent });
@@ -161,7 +155,7 @@ export function createCodeModeResultsAccess(
     },
     load(id: unknown) {
       const { entry } = find(id);
-      return { value: JSON.parse(entry.json) as unknown, networkContent: entry.networkContent };
+      return { json: entry.json, networkContent: entry.networkContent };
     },
     delete(id: unknown) {
       const { store, entry, id: key } = find(id);

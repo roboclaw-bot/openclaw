@@ -1,58 +1,68 @@
+import { addAbortListener } from "node:events";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import type { DatabaseSync } from "node:sqlite";
 import { isMainThread, threadId } from "node:worker_threads";
-import { disposeNodeSqliteDependents } from "../infra/kysely-sync-cache-state.js";
-import { openNodeSqliteDatabase } from "../infra/node-sqlite.js";
 import { isPathInside } from "../infra/path-guards.js";
-import { setSqliteBusyTimeout } from "../infra/sqlite-busy-timeout.js";
+import { registerProcessExitCleanup } from "../infra/process-exit-cleanup.js";
+import { revokeSqliteDatabaseAdmissionsForPath } from "../infra/sqlite-database-admission.js";
+import { resolveAgentDatabaseIdleHandleTtlMs } from "../infra/sqlite-handle-lifecycle.js";
 import type { SqliteIntegrityDiagnostics } from "../infra/sqlite-integrity.js";
-import { createSqliteTerminalOpenLatch } from "../infra/sqlite-terminal-open-latch.js";
-import { registerSqliteCacheExitClose } from "../infra/sqlite-wal.js";
+import {
+  deferSqlitePostCommitPublication,
+  hasSqlitePostCommitScope,
+} from "../infra/sqlite-post-commit.js";
 import { createSubsystemLogger } from "../logging/subsystem.js";
-import { normalizeAgentId } from "../routing/session-key.js";
+import { getGatewayShutdownCleanupSignal } from "../process/gateway-work-admission.js";
+import { runInDetachedAsyncContext } from "../shared/detached-async-context.js";
 import { resolveGlobalSingleton } from "../shared/global-singleton.js";
-import { releaseAgentDeletionDatabaseCleanup } from "./agent-deletion-cleanup.js";
+import { agentDatabaseBorrowers, retainAgentDatabase } from "./openclaw-agent-db-borrower.js";
+import {
+  createAgentDatabaseHandleCloser,
+  stopAgentDatabaseWalMaintenance,
+} from "./openclaw-agent-db-close.js";
 import type {
   OpenClawAgentDatabase,
-  OpenClawAgentDatabaseOwnerInspection,
+  OpenClawAgentDatabaseOptions,
 } from "./openclaw-agent-db-contract.js";
 import {
+  hasAgentDatabaseMaintenanceAuthority,
   readOpenClawAgentDatabaseWorkerLeaseReceiptFromClaim,
   releaseOpenClawAgentDatabaseLease,
   type OpenClawAgentDatabaseWorkerLeaseReceipt,
 } from "./openclaw-agent-db-lease.js";
+import { assertAgentDatabaseMaintenanceAuthority } from "./openclaw-agent-db-maintenance-authority.js";
 import {
   drainAgentDatabaseResources,
+  discardAgentShutdownCheckpoint,
+  finishAgentShutdownCheckpoints,
+  hasOpenClawAgentDatabaseAsyncResources,
   matchesAgentDatabaseClose,
+  registerAgentDatabaseResourceReleaseHandler,
   revokeAgentDatabaseResources,
+  withAgentDatabaseCloseFence,
 } from "./openclaw-agent-db-resources.js";
+import { agentDatabaseTerminalOpens } from "./openclaw-agent-db-terminal.js";
 import {
-  assertSupportedAgentSchemaVersion,
-  readExistingAgentSchemaMeta,
-} from "./openclaw-agent-db-schema-helpers.js";
-import type { OpenClawAgentDatabaseValidation } from "./openclaw-agent-db-validation-cache.js";
+  clearOpenClawAgentDatabaseValidationCache,
+  invalidateOpenClawAgentDatabaseValidation,
+  type OpenClawAgentDatabaseValidation,
+} from "./openclaw-agent-db-validation-cache.js";
 import {
+  getOpenClawDatabaseMaintenanceResourceScope,
   getOpenClawDatabaseMaintenanceScope,
-  observeOpenClawDatabaseMaintenanceResource,
 } from "./openclaw-state-db-async-lifecycle.js";
-import { OPENCLAW_SQLITE_BUSY_TIMEOUT_MS } from "./openclaw-state-db.js";
 
-// Target 64 cached handles (roughly three WAL FDs each). Live borrowers,
-// transactions and incognito sessions keep their handles until owner release.
-const OPENCLAW_AGENT_DB_OPEN_HANDLE_CAP = 64;
 const agentDbLog = createSubsystemLogger("state/agent-db");
 const OPENCLAW_AGENT_DB_SLOW_OPEN_MS = 1_000;
-// Native and transformed SDK graphs must share the complete owner lifecycle;
-// sharing only handles would split borrow pins, failure latches, and cleanup.
-type AgentDatabaseLifecycle = {
-  databases: Map<string, OpenClawAgentDatabase>;
-  borrowers: WeakMap<DatabaseSync, Set<object>>;
-  incognito: WeakSet<OpenClawAgentDatabase>;
-  generation: number;
-  failures: Map<string, unknown>;
-  leases: Map<string, { leaseId: string; env: NodeJS.ProcessEnv }>;
-  terminal: ReturnType<typeof createSqliteTerminalOpenLatch>;
+type AgentDatabaseLifecycle = typeof agentDatabaseBorrowers & {
+  leases: Map<
+    string,
+    {
+      leaseId: string;
+      env: NodeJS.ProcessEnv;
+    }
+  >;
+  terminal: typeof agentDatabaseTerminalOpens;
   unregisterExitClose: (() => void) | null;
   pending: Map<string, PendingAgentDatabaseOpen>;
   activePending: Set<PendingAgentDatabaseOpen>;
@@ -67,20 +77,16 @@ export type PendingAgentDatabaseOpen = {
   operations: number;
   releaseBorrow?: () => void;
   validation?: OpenClawAgentDatabaseValidation;
+  integrityRevoked?: boolean;
+  workerPrepared?: boolean;
 };
 type RetainedAgentDatabaseClose = { agentId: string; path: string; close: () => void };
 const cache = resolveGlobalSingleton<AgentDatabaseLifecycle>(
   Symbol.for("openclaw.agentDatabaseLifecycle"),
   () => ({
-    databases: new Map(),
-    borrowers: new WeakMap(),
-    incognito: new WeakSet(),
-    generation: 0,
-    failures: new Map(),
+    ...agentDatabaseBorrowers,
     leases: new Map(),
-    terminal: createSqliteTerminalOpenLatch({
-      closeByPath: (pathname) => closeOpenClawAgentDatabaseByPath(pathname),
-    }),
+    terminal: agentDatabaseTerminalOpens,
     unregisterExitClose: null,
     pending: new Map(),
     activePending: new Set(),
@@ -88,11 +94,75 @@ const cache = resolveGlobalSingleton<AgentDatabaseLifecycle>(
   }),
 );
 
+agentDatabaseTerminalOpens.hooks.close = (pathname) => {
+  invalidateOpenClawAgentDatabaseValidation(pathname, "a refused open");
+  revokeSqliteDatabaseAdmissionsForPath(pathname);
+  closeOpenClawAgentDatabaseByPath(pathname);
+};
+agentDatabaseBorrowers.refreshIdleTimer = refreshAgentDatabaseIdleTimer;
+registerAgentDatabaseResourceReleaseHandler((resource) => {
+  if (!getGatewayShutdownCleanupSignal().aborted) {
+    return;
+  }
+  for (const database of cache.databases.values()) {
+    if (matchesAgentDatabaseClose({ path: database.path }, resource)) {
+      cache.idleTimers.get(database.db)?.refresh();
+    }
+  }
+});
+
+const closeHandle = createAgentDatabaseHandleCloser(cache);
+export function closeCachedOpenClawAgentDatabase(
+  database: OpenClawAgentDatabase,
+  options?: { skipCheckpoint?: boolean },
+) {
+  discardAgentShutdownCheckpoint({ path: database.path });
+  return closeHandle(database, options);
+}
+
+export function registerAgentDatabaseHandle(
+  database: OpenClawAgentDatabase,
+  leaseId: string,
+  env: NodeJS.ProcessEnv,
+): void {
+  cache.leases.set(database.path, { leaseId, env });
+  cache.databases.set(database.path, database);
+}
+
+export function deferOpenClawAgentPostCommitPublication(
+  database: OpenClawAgentDatabase,
+  publish: (options: OpenClawAgentDatabaseOptions) => void,
+): boolean {
+  if (!hasSqlitePostCommitScope(database.db)) {
+    return false;
+  }
+  if (hasAgentDatabaseMaintenanceAuthority()) {
+    assertAgentDatabaseMaintenanceAuthority();
+    return false;
+  }
+  const lease = cache.leases.get(database.path);
+  if (cache.databases.get(database.path) !== database || !lease) {
+    throw new Error("Agent post-commit publication requires its admitted database owner");
+  }
+  const options = {
+    agentId: database.agentId,
+    path: database.path,
+    env: { ...lease.env },
+  };
+  return deferSqlitePostCommitPublication(database.db, () => publish(options));
+}
+
 function logResourceCloseFailure(pathname: string, error: unknown): void {
   agentDbLog.warn("Agent database resource close failed", { path: pathname, error });
 }
 
-/** Each physical-open generator owns these checkpoints across any integrity await. */
+function unregisterUnusedAgentDatabaseExitClose(): void {
+  if (cache.databases.size === 0 && cache.retainedCloses.size === 0) {
+    cache.unregisterExitClose?.();
+    cache.unregisterExitClose = null;
+  }
+}
+
 export function startAgentDatabaseOpenTiming(
   agentId: string,
   pathname: string,
@@ -106,7 +176,20 @@ export function startAgentDatabaseOpenTiming(
     const completedMs = Math.floor(performance.now() - startedAt);
     phaseDurationsMs[phase] = completedMs - elapsedMs;
     elapsedMs = completedMs;
-    // Registration is the final checkpoint; intermediate phases never emit a partial summary.
+    if (phase === "validation" && diagnostics.integrityGateReason) {
+      agentDbLog.info(
+        `agent database integrity gate for ${agentId}: reason=${diagnostics.integrityGateReason}, mode=${diagnostics.integrityGateMode}, outcome=${diagnostics.integrityGateOutcome}, elapsedMs=${diagnostics.integrityGateMs ?? phaseDurationsMs.validation}`,
+        {
+          agentId,
+          path: pathname,
+          pid: process.pid,
+          threadId,
+          isMainThread,
+          admissionMode,
+          ...diagnostics,
+        },
+      );
+    }
     if (phase === "registration" && elapsedMs >= OPENCLAW_AGENT_DB_SLOW_OPEN_MS) {
       agentDbLog.warn("slow OpenClaw agent database open", {
         agentId,
@@ -124,7 +207,6 @@ export function startAgentDatabaseOpenTiming(
   };
 }
 
-// A failed native close or lease release keeps its original owner until retry succeeds.
 export function retainFailedAgentDatabaseClose(
   agentId: string,
   pathname: string,
@@ -140,7 +222,7 @@ export function retainFailedAgentDatabaseClose(
   };
   cache.retainedCloses.add(retained);
   getOpenClawDatabaseMaintenanceScope()?.own(retained, "agent-handles", retained.close);
-  cache.unregisterExitClose ??= registerSqliteCacheExitClose(closeOpenClawAgentDatabases);
+  cache.unregisterExitClose ??= registerProcessExitCleanup(closeOpenClawAgentDatabases);
 }
 
 export function revokePendingAgentDatabaseOpen(pathname: string, expectedAgentId?: string): void {
@@ -154,107 +236,103 @@ export function revokePendingAgentDatabaseOpen(pathname: string, expectedAgentId
   }
 }
 
-export function retainAgentDatabase(db: DatabaseSync): () => void {
-  observeOpenClawDatabaseMaintenanceResource(db);
-  const borrowers = cache.borrowers.get(db) ?? new Set<object>();
-  const borrower = {};
-  borrowers.add(borrower);
-  cache.borrowers.set(db, borrowers);
-  return () => {
-    borrowers.delete(borrower);
+export function refreshAgentDatabaseIdleTimer(database: OpenClawAgentDatabase): void {
+  const existing = cache.idleTimers.get(database.db);
+  if (existing) {
+    existing.refresh();
+    return;
+  }
+  const cleanupSignal = getGatewayShutdownCleanupSignal();
+  const closeIdle = () => {
+    if (cache.databases.get(database.path) !== database) {
+      cache.idleTimers.get(database.db)?.[Symbol.dispose]();
+      cache.idleTimers.delete(database.db);
+      return;
+    }
+    if (getOpenClawDatabaseMaintenanceResourceScope(database.db)) {
+      return;
+    }
+    if (database.db.isOpen && cache.borrowers.get(database.db)?.size) {
+      return;
+    }
+    if (database.db.isOpen && database.db.isTransaction) {
+      timer.refresh();
+      return;
+    }
+    if (cleanupSignal.aborted && hasOpenClawAgentDatabaseAsyncResources({ path: database.path })) {
+      return;
+    }
+    try {
+      closeCachedOpenClawAgentDatabase(database);
+      cache.databases.delete(database.path);
+      cache.failures.delete(database.path);
+      unregisterUnusedAgentDatabaseExitClose();
+    } catch (error) {
+      logResourceCloseFailure(database.path, error);
+      timer.refresh();
+    }
   };
+  const refresh = () => {
+    if (cleanupSignal.aborted) {
+      runInDetachedAsyncContext(() => queueMicrotask(closeIdle));
+    } else {
+      timer.refresh();
+    }
+  };
+  const timer = runInDetachedAsyncContext(() =>
+    setTimeout(closeIdle, resolveAgentDatabaseIdleHandleTtlMs()),
+  );
+  const cleanupListener = addAbortListener(cleanupSignal, refresh);
+  timer.unref();
+  cache.idleTimers.set(database.db, {
+    refresh,
+    [Symbol.dispose]() {
+      clearTimeout(timer);
+      cleanupListener[Symbol.dispose]();
+    },
+  });
 }
 
-/** Dispose only this publication; a later admission at the same path is independent. */
-export function closeMaintenanceAgentDatabase(database: OpenClawAgentDatabase): void {
+export async function closeMaintenanceAgentDatabase(
+  database: OpenClawAgentDatabase,
+): Promise<void> {
+  await stopAgentDatabaseWalMaintenance(database);
   if (cache.databases.get(database.path) !== database) {
     return;
   }
   closeCachedOpenClawAgentDatabase(database);
   cache.databases.delete(database.path);
   cache.failures.delete(database.path);
-  if (cache.incognito.has(database)) {
-    cache.generation += 1;
-  }
 }
 
-export function closeCachedOpenClawAgentDatabase(
+export function createAgentDatabaseScopeOwnedClose(
   database: OpenClawAgentDatabase,
-  options: { eviction?: boolean } = {},
-): void {
-  // Eviction must stay cheap: PASSIVE skips waiting on concurrent readers,
-  // whose drained TRUNCATE checkpoints blocked the event loop for seconds.
-  disposeNodeSqliteDependents(database.db);
-  database.walMaintenance.close(options.eviction ? { checkpointMode: "PASSIVE" } : undefined);
-  if (database.db.isOpen) {
-    database.db.close();
-  }
-  const lease = cache.leases.get(database.path);
-  if (lease) {
-    releaseOpenClawAgentDatabaseLease(lease.leaseId, { env: lease.env });
-    cache.leases.delete(database.path);
-  }
-  releaseAgentDeletionDatabaseCleanup(database);
+  owner: string,
+): () => Promise<void> {
+  const release = retainAgentDatabase(database.db);
+  return async () => {
+    if (cache.databases.get(database.path) === database) {
+      await closeOpenClawAgentDatabaseByPathAsync(database.path, database.agentId);
+    } else if (database.db.isOpen) {
+      throw new Error(`${owner} lost its database close owner.`);
+    }
+    release();
+  };
 }
 
-export function evictLruAgentDatabaseHandles(): void {
-  // Synchronous callers re-fetch at operation entry. Borrowers retain the exact
-  // connection across awaits, including prepared statements and loaded extensions.
-  while (cache.databases.size >= OPENCLAW_AGENT_DB_OPEN_HANDLE_CAP) {
-    let evicted = false;
-    for (const [pathname, database] of cache.databases) {
-      // Failed lease release can leave a closed handle cached; retry its cleanup
-      // before reading isTransaction, which rejects closed handles. Incognito
-      // identity was recorded at open, including explicit-env sentinel paths.
-      if (
-        database.db.isOpen &&
-        (database.db.isTransaction ||
-          cache.borrowers.get(database.db)?.size ||
-          cache.incognito.has(database))
-      ) {
-        continue;
-      }
-      // Registry rows are durable discovery metadata; only explicit disposal
-      // unregisters them, while eviction closes this process-local handle.
-      closeCachedOpenClawAgentDatabase(database, { eviction: true });
-      cache.databases.delete(pathname);
-      cache.failures.delete(pathname);
-      if (cache.incognito.has(database)) {
-        cache.generation += 1;
-      }
-      agentDbLog.debug("evicted OpenClaw agent database handle", {
-        agentId: database.agentId,
-        openHandles: cache.databases.size,
-        path: pathname,
-      });
-      evicted = true;
-      break;
-    }
-    if (!evicted) {
-      // Live borrows, incognito state, and transactions cannot be evicted.
-      // Their owners release them; an unrelated agent must still be able to open.
-      agentDbLog.warn("agent database handle cap exceeded; all cached handles are retained", {
-        cap: OPENCLAW_AGENT_DB_OPEN_HANDLE_CAP,
-        openHandles: cache.databases.size,
-      });
-      return;
-    }
-  }
-}
-
-/** Close one cached agent database identified by its exact resolved pathname. */
 export function closeOpenClawAgentDatabaseByPath(
   pathname: string,
   expectedAgentId?: string,
 ): boolean {
-  // Cache keys are lexical resolved paths. Do not realpath aliases here: a
-  // symlink swap must never redirect cleanup onto a different cached database.
+  return closeAgentDatabaseByPathWithReceipt(pathname, expectedAgentId) !== undefined;
+}
+
+export function closeAgentDatabaseByPathWithReceipt(pathname: string, expectedAgentId?: string) {
   const resolvedPath = path.resolve(pathname);
   void revokeAgentDatabaseResources(
     { path: resolvedPath, agentId: expectedAgentId },
     logResourceCloseFailure,
   );
-  // Revocation is immediate; the async owner retains its lease until native work joins.
   revokePendingAgentDatabaseOpen(resolvedPath, expectedAgentId);
   for (const retained of cache.retainedCloses) {
     if (
@@ -266,28 +344,20 @@ export function closeOpenClawAgentDatabaseByPath(
   }
   const database = cache.databases.get(resolvedPath);
   if (!database || (expectedAgentId !== undefined && database.agentId !== expectedAgentId)) {
-    return false;
+    return undefined;
   }
-  const incognito = cache.incognito.has(database);
-  closeCachedOpenClawAgentDatabase(database);
+  const receipt = closeCachedOpenClawAgentDatabase(database);
   cache.databases.delete(resolvedPath);
   cache.failures.delete(resolvedPath);
-  if (incognito) {
-    cache.generation += 1;
-  }
-  if (cache.databases.size === 0 && cache.retainedCloses.size === 0) {
-    cache.unregisterExitClose?.();
-    cache.unregisterExitClose = null;
-  }
-  return true;
+  unregisterUnusedAgentDatabaseExitClose();
+  return receipt;
 }
 
-export type OpenClawAgentDatabaseWorkerCloseResult = {
-  errors: Error[];
-  settled: boolean;
-};
+type OpenClawAgentDatabaseWorkerCloseResult = { errors: Error[] } & (
+  | { settled: true }
+  | { settled: false; pending: "database handle close" | "lease release" }
+);
 
-/** Capture only the exact claim belonging to this admitted Worker connection. */
 export function readOpenClawAgentDatabaseWorkerLeaseReceipt(
   pathname: string,
 ): OpenClawAgentDatabaseWorkerLeaseReceipt {
@@ -304,21 +374,17 @@ export function readOpenClawAgentDatabaseWorkerLeaseReceipt(
   });
 }
 
-/**
- * Converge a terminating worker's cached handle and durable lease without
- * turning an already committed worker result into an operation failure.
- * Callers own a bounded retry policy and must surface an unsettled result.
- */
-export function settleOpenClawAgentDatabaseWorkerClose(
+export async function settleOpenClawAgentDatabaseWorkerClose(
   pathname: string,
-): OpenClawAgentDatabaseWorkerCloseResult {
+  options?: { skipCheckpoint?: boolean },
+): Promise<OpenClawAgentDatabaseWorkerCloseResult> {
   const resolvedPath = path.resolve(pathname);
   const errors: Error[] = [];
   const database = cache.databases.get(resolvedPath);
   if (database) {
     try {
-      disposeNodeSqliteDependents(database.db);
-      database.walMaintenance.close();
+      await stopAgentDatabaseWalMaintenance(database);
+      closeCachedOpenClawAgentDatabase(database, options);
     } catch (error) {
       errors.push(error instanceof Error ? error : new Error(String(error)));
     }
@@ -330,16 +396,11 @@ export function settleOpenClawAgentDatabaseWorkerClose(
       }
     }
     if (!database.db.isOpen) {
-      const incognito = cache.incognito.has(database);
+      cache.idleTimers.get(database.db)?.[Symbol.dispose]();
+      cache.idleTimers.delete(database.db);
       cache.databases.delete(resolvedPath);
       cache.failures.delete(resolvedPath);
-      if (incognito) {
-        cache.generation += 1;
-      }
-      if (cache.databases.size === 0 && cache.retainedCloses.size === 0) {
-        cache.unregisterExitClose?.();
-        cache.unregisterExitClose = null;
-      }
+      unregisterUnusedAgentDatabaseExitClose();
     }
   }
 
@@ -347,7 +408,10 @@ export function settleOpenClawAgentDatabaseWorkerClose(
     const lease = cache.leases.get(resolvedPath);
     if (lease) {
       try {
-        releaseOpenClawAgentDatabaseLease(lease.leaseId, { env: lease.env });
+        releaseOpenClawAgentDatabaseLease(lease.leaseId, {
+          env: lease.env,
+          initializationAgentPaths: [resolvedPath],
+        });
         cache.leases.delete(resolvedPath);
       } catch (error) {
         errors.push(error instanceof Error ? error : new Error(String(error)));
@@ -355,13 +419,14 @@ export function settleOpenClawAgentDatabaseWorkerClose(
     }
   }
 
-  return {
-    errors,
-    settled: !cache.databases.get(resolvedPath)?.db.isOpen && !cache.leases.has(resolvedPath),
-  };
+  if (cache.databases.get(resolvedPath)?.db.isOpen) {
+    return { errors, settled: false, pending: "database handle close" };
+  }
+  return cache.leases.has(resolvedPath)
+    ? { errors, settled: false, pending: "lease release" }
+    : { errors, settled: true };
 }
 
-/** Close cached agent handles, optionally restricted to one runtime root. */
 export function closeOpenClawAgentDatabases(rootPath?: string): void {
   void revokeAgentDatabaseResources({ rootPath }, logResourceCloseFailure);
   for (const pathname of cache.pending.keys()) {
@@ -381,79 +446,63 @@ export function closeOpenClawAgentDatabases(rootPath?: string): void {
   }
 }
 
-/** Drain native opens before a lifecycle owner releases shared state or removes its root. */
+export function recordOpenClawAgentDatabaseOpenFailure(pathname: string, error: Error): void {
+  cache.terminal.record(pathname, error);
+}
+
+export function closeOpenClawAgentDatabasesForTest(rootPath?: string): void {
+  closeOpenClawAgentDatabases(rootPath);
+  clearOpenClawAgentDatabaseValidationCache(rootPath);
+  cache.terminal.clearAll(rootPath);
+}
+
 export async function closeOpenClawAgentDatabasesAsync(rootPath?: string): Promise<void> {
-  await drainAgentDatabaseResources({ rootPath }, async () => {
-    while (true) {
-      const pending = [...cache.activePending].filter(
-        (owner) => rootPath === undefined || isPathInside(rootPath, owner.path),
-      );
-      if (pending.length === 0) {
-        break;
-      }
-      for (const owner of pending) {
-        revokePendingAgentDatabaseOpen(owner.path);
-      }
-      await Promise.allSettled(pending.map((owner) => owner.promise));
+  const selection = { rootPath };
+  await withAgentDatabaseCloseFence(selection, async (resourcePaths) => {
+    const nativePaths = new Set(
+      [...cache.databases.values(), ...cache.activePending, ...cache.retainedCloses]
+        .filter((owner) => matchesAgentDatabaseClose(selection, owner))
+        .map((owner) => owner.path),
+    );
+    const paths = new Set([...nativePaths, ...resourcePaths]);
+    const results = await Promise.allSettled(
+      [...paths].map((pathname) =>
+        nativePaths.has(pathname)
+          ? closeOpenClawAgentDatabaseByPathAsync(pathname)
+          : drainAgentDatabaseResources({ ...selection, path: pathname }, async () => {}),
+      ),
+    );
+    const errors = results.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
+    if (errors.length > 0) {
+      throw new AggregateError(errors, "Agent database close failed");
     }
-    closeOpenClawAgentDatabases(rootPath);
+    await finishAgentShutdownCheckpoints(selection);
   });
 }
 
-/** Drain the exact retained owner before deletion, quarantine, or file replacement. */
 export async function closeOpenClawAgentDatabaseByPathAsync(
   pathname: string,
   expectedAgentId?: string,
 ): Promise<boolean> {
   const selection = { path: path.resolve(pathname), agentId: expectedAgentId };
+  discardAgentShutdownCheckpoint(selection);
   revokePendingAgentDatabaseOpen(selection.path, expectedAgentId);
   return drainAgentDatabaseResources(selection, async () => {
-    while (true) {
-      const pending = [...cache.activePending].filter((owner) =>
-        matchesAgentDatabaseClose(selection, owner),
-      );
-      if (pending.length === 0) {
-        break;
-      }
-      for (const owner of pending) {
-        revokePendingAgentDatabaseOpen(owner.path, expectedAgentId);
-      }
-      await Promise.allSettled(pending.map((owner) => owner.promise));
+    const pending = [...cache.activePending].filter((owner) =>
+      matchesAgentDatabaseClose(selection, owner),
+    );
+    for (const owner of pending) {
+      revokePendingAgentDatabaseOpen(owner.path, expectedAgentId);
+    }
+    await Promise.allSettled(pending.map((owner) => owner.promise));
+    const database = cache.databases.get(selection.path);
+    if (database && (expectedAgentId === undefined || database.agentId === expectedAgentId)) {
+      await stopAgentDatabaseWalMaintenance(database);
     }
     return closeOpenClawAgentDatabaseByPath(selection.path, expectedAgentId);
   });
-}
-
-/** Read a database's durable role and agent owner without mutating it. */
-export function inspectOpenClawAgentDatabaseOwner(
-  pathname: string,
-): OpenClawAgentDatabaseOwnerInspection {
-  let db: DatabaseSync | undefined;
-  try {
-    // Failed opens retain a disposal-only handle whose agentId is the request,
-    // not a verified owner. Only admitted handles can answer from cache.
-    const resolvedPath = path.resolve(pathname);
-    const opened = cache.databases.get(resolvedPath);
-    if (opened?.db.isOpen && !cache.failures.has(resolvedPath)) {
-      assertSupportedAgentSchemaVersion(opened.db, pathname);
-      return { status: "owned", agentId: opened.agentId };
-    }
-    db = openNodeSqliteDatabase(pathname, { readOnly: true });
-    setSqliteBusyTimeout(db, OPENCLAW_SQLITE_BUSY_TIMEOUT_MS);
-    assertSupportedAgentSchemaVersion(db, pathname);
-    const existing = readExistingAgentSchemaMeta(db);
-    if (!existing) {
-      return { status: "unowned" };
-    }
-    if (existing.role !== "agent" || !existing.agentId) {
-      return { status: "unreadable" };
-    }
-    return { status: "owned", agentId: normalizeAgentId(existing.agentId) };
-  } catch {
-    return { status: "unreadable" };
-  } finally {
-    db?.close();
-  }
 }
 
 export { cache as agentDatabaseLifecycle };

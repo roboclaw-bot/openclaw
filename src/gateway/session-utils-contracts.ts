@@ -7,20 +7,28 @@ import type { selectModelCatalogRuntimeEntry } from "../agents/model-catalog-vie
 import type { resolveSessionModelRef } from "../agents/session-model-ref.js";
 import type { SubagentRunReadIndex } from "../agents/subagents/registry/subagent-registry-read.js";
 import type { SubagentRunReadRecord } from "../agents/subagents/registry/subagent-registry-read.types.js";
-import type { ThinkLevel, listThinkingLevelOptions } from "../auto-reply/thinking.js";
-import type { SessionAcpMeta, SessionEntry } from "../config/sessions.js";
-import type { SessionEntryReadSource } from "../config/sessions/session-accessor.js";
-import type { InternalSessionEntry } from "../config/sessions/types.js";
+import type { ThinkLevel, resolveThinkingProfile } from "../auto-reply/thinking.js";
+import type { SessionEntry } from "../config/sessions/types.js";
 import type { ProjectedAgentRunIndex } from "../infra/agent-run-registry.js";
-import type { ModelCostConfig } from "../utils/usage-format.js";
-import type { CurrentUserProfileDisplay } from "./current-user-profile-display.js";
+import type { CapturedModelCostPricing } from "../model-catalog/usage-pricing.js";
+import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.types.js";
+import type { GatewayThinkingLevelOption } from "../shared/session-types.js";
+import type {
+  SessionActorProfileIdentity,
+  SessionIdentityProjection,
+} from "./session-identity-projection.js";
+
+export type { SessionActorProfileIdentity } from "./session-identity-projection.js";
 
 export type GatewayModelThinkingProfile = {
-  thinkingLevels: ReturnType<typeof listThinkingLevelOptions>;
+  thinkingLevels: GatewayThinkingLevelOption[];
   thinkingDefault?: ThinkLevel;
 };
 
-export type SessionActorProfileIdentity = Extract<CurrentUserProfileDisplay, { kind: "resolved" }>;
+export type GatewayModelThinkingFacts = {
+  profile: ReturnType<typeof resolveThinkingProfile>;
+  metadata: GatewayModelThinkingProfile;
+};
 
 export type GatewaySessionModelSource = {
   entry: SessionEntry | undefined;
@@ -28,34 +36,28 @@ export type GatewaySessionModelSource = {
 };
 
 export type SessionListRowContext = {
+  identityProjection?: SessionIdentityProjection;
   workerPlacementEnvironment?: NodeJS.ProcessEnv;
   projectedAgentRuns?: ProjectedAgentRunIndex;
+  projectedSubagentActivity?: ReadonlySet<string>;
   subagentRuns: SubagentRunReadIndex<SubagentRunReadRecord>;
   subagentRunsByChildSessionKey: ReadonlyMap<string, readonly SubagentRunReadRecord[]>;
   configuredDefaultModelByAgent: Map<string, ReturnType<typeof resolveSessionModelRef>>;
-  thinkingMetadataByModelRef: Map<string, GatewayModelThinkingProfile>;
+  thinkingFactsByModelRef: Map<string, GatewayModelThinkingFacts>;
   findModelCatalogEntry: typeof findModelCatalogEntry;
   selectModelCatalogRuntimeEntry: typeof selectModelCatalogRuntimeEntry;
-  displayModelIdentityByKey: Map<string, { provider?: string; model?: string }>;
-  modelCostConfigByModelRef: Map<string, ModelCostConfig | undefined>;
+  displayModelIdentityByKey: Map<
+    string,
+    {
+      metadataSnapshot?: PluginMetadataSnapshot | null;
+      identity: { provider?: string; model?: string };
+    }
+  >;
+  modelCostPricing?: CapturedModelCostPricing;
   userProfileIdentityById: Map<string, SessionActorProfileIdentity | undefined>;
-  acpSessionMetaByEntry: Map<SessionEntry, SessionAcpMeta | undefined>;
 };
 
 export type SessionListRowContextProvider = () => SessionListRowContext;
-
-export type GatewaySessionStoreTarget = {
-  agentId: string;
-  storePath: string;
-  canonicalKey: string;
-  storeKeys: string[];
-};
-
-export type GatewaySessionStoreTargetWithStore = GatewaySessionStoreTarget & {
-  canonicalValidationError?: Error;
-  store: Record<string, InternalSessionEntry>;
-  readSource?: SessionEntryReadSource;
-};
 
 export function createSessionRowModelCacheKey(
   provider: string | undefined,
@@ -69,3 +71,10 @@ export type SessionListActiveRunProjector = (
   entry: SessionEntry,
   agentId: string,
 ) => { active: boolean; status?: "queued" };
+
+export type SessionChildActivity = {
+  revision?: object;
+  childSessions: string[] | undefined;
+  hasActiveSubagentRun: boolean;
+  hasDirectlyWorkingChild?: boolean;
+};

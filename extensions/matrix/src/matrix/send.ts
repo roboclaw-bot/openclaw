@@ -1,6 +1,9 @@
 import type { MessageReceiptPartKind } from "openclaw/plugin-sdk/channel-outbound";
+import { isVoiceMessageCompatibleAudio } from "openclaw/plugin-sdk/media-runtime";
+import { loadOutboundMediaFromUrl, readMediaDurationMs } from "openclaw/plugin-sdk/outbound-media";
 import { requireRuntimeConfig } from "openclaw/plugin-sdk/plugin-config-runtime";
 import type { PollInput } from "openclaw/plugin-sdk/poll-runtime";
+import { asOptionalObjectRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
 import type { CoreConfig } from "../types.js";
 import {
   createMatrixPlannedEvents,
@@ -9,8 +12,7 @@ import {
   resolveMatrixDurableDeliveryIdentity,
   type MatrixPreparedEvent,
 } from "./delivery-plan.js";
-import { loadOutboundMediaFromUrl } from "./outbound-media-runtime.js";
-import { buildPollStartContent, M_POLL_START } from "./poll-types.js";
+import { buildPollStartContent, ORG_POLL_START } from "./poll-types.js";
 import { buildMatrixReactionContent } from "./reaction-common.js";
 import { buildMatrixMessageRelation, resolveMatrixReplyToEventId } from "./relations.js";
 import type { MatrixClient, MatrixRawEvent } from "./sdk.js";
@@ -28,14 +30,8 @@ import {
   extractMatrixMentions,
   resolveMatrixMentionsForBody,
   resolveMatrixMsgType,
-  resolveMatrixVoiceDecision,
 } from "./send/formatting.js";
-import {
-  buildMediaContent,
-  prepareImageInfo,
-  resolveMediaDurationMs,
-  uploadMediaWithEncryption,
-} from "./send/media.js";
+import { prepareImageInfo, uploadMediaWithEncryption } from "./send/media.js";
 import { createMatrixSendReceipt, type MatrixReceiptEvent } from "./send/receipt.js";
 import { normalizeThreadId, resolveMatrixRoomId } from "./send/targets.js";
 import {
@@ -44,6 +40,7 @@ import {
   MsgType,
   RelationType,
   type MatrixExtraContentFields,
+  type MatrixMediaContent,
   type MatrixOutboundContent,
   type MatrixSendOpts,
   type MatrixSendResult,
@@ -54,54 +51,15 @@ export { chunkMatrixText, prepareMatrixSingleText } from "./send/chunking.js";
 export { resolveMatrixMentionsForBody } from "./send/formatting.js";
 export { resolveMatrixRoomId } from "./send/targets.js";
 
-type MatrixClientResolveOpts = {
-  client?: MatrixClient;
-  cfg?: CoreConfig;
-  timeoutMs?: number;
-  accountId?: string | null;
-};
-
-function isMatrixClient(value: MatrixClient | MatrixClientResolveOpts): value is MatrixClient {
-  return typeof (value as { sendEvent?: unknown }).sendEvent === "function";
-}
-
-function normalizeMatrixClientResolveOpts(
-  opts?: MatrixClient | MatrixClientResolveOpts,
-): MatrixClientResolveOpts {
-  if (!opts) {
-    return {};
-  }
-  if (isMatrixClient(opts)) {
-    return { client: opts };
-  }
-  return {
-    client: opts.client,
-    cfg: opts.cfg,
-    timeoutMs: opts.timeoutMs,
-    accountId: opts.accountId,
-  };
-}
+type MatrixClientResolveOpts = Parameters<typeof withResolvedMatrixControlClient>[0];
 
 function resolvePreviousThreadId(previousEvent: unknown): string | undefined {
-  if (!previousEvent || typeof previousEvent !== "object") {
+  const content = asOptionalObjectRecord(asOptionalObjectRecord(previousEvent)?.content);
+  const relation = asOptionalObjectRecord(content?.["m.relates_to"]);
+  if (relation?.rel_type !== RelationType.Thread || typeof relation.event_id !== "string") {
     return undefined;
   }
-  const content = (previousEvent as { content?: unknown }).content;
-  if (!content || typeof content !== "object") {
-    return undefined;
-  }
-  const relation = (content as Record<string, unknown>)["m.relates_to"];
-  if (!relation || typeof relation !== "object") {
-    return undefined;
-  }
-  const relationRecord = relation as { event_id?: unknown; rel_type?: unknown };
-  if (
-    relationRecord.rel_type !== RelationType.Thread ||
-    typeof relationRecord.event_id !== "string"
-  ) {
-    return undefined;
-  }
-  return normalizeThreadId(relationRecord.event_id) ?? undefined;
+  return normalizeThreadId(relation.event_id) ?? undefined;
 }
 
 function withMatrixExtraContentFields<T extends Record<string, unknown>>(
@@ -153,6 +111,8 @@ export async function sendMessageMatrix(
       cfg: opts.cfg,
       timeoutMs: opts.timeoutMs,
       accountId: opts.accountId,
+      signal: opts.signal,
+      assertDirectAdapterHandoff: opts.assertDirectAdapterHandoff,
     },
     async (client) => {
       const roomId = await resolveMatrixRoomId(client, to);
@@ -169,22 +129,31 @@ export async function sendMessageMatrix(
             wireEventType: wireEventType!,
           })
         : null;
-      let plannedEvents: MatrixPreparedEvent[] | undefined = storedPlan?.events;
+      let plannedEvents: readonly MatrixPreparedEvent[] | undefined = storedPlan?.events;
       if (!plannedEvents) {
         const preparedText = chunkMatrixText(messageText, {
           cfg,
           accountId: opts.accountId,
-          preserveWhitespace: true,
         });
         const { chunks, convertedText, preparedBody, fitsInSingleEvent, tableMode } = preparedText;
         const singleEventBody = fitsInSingleEvent ? preparedBody : undefined;
         const relation = buildMatrixMessageRelation({ ...opts, threadId });
+        let textChunks = chunks;
+        let textRelation = relation;
         let pendingExtraContent = opts.extraContent;
         const events: Omit<MatrixPreparedEvent, "transactionId">[] = [];
-        const prepareContent = (
+        const prepareContent = async (
           content: MatrixOutboundContent,
           receiptKind: MessageReceiptPartKind,
+          markdown: string,
         ) => {
+          await enrichMatrixFormattedContent({
+            client,
+            content,
+            markdown,
+            preparedBody: markdown === convertedText ? singleEventBody : undefined,
+            tableMode,
+          });
           events.push({
             content: withMatrixExtraContentFields(content, pendingExtraContent),
             receiptKind,
@@ -204,18 +173,12 @@ export async function sendMessageMatrix(
             contentType: media.contentType,
             filename: media.fileName,
           });
-          const durationMs = await resolveMediaDurationMs({
-            buffer: media.buffer,
-            contentType: media.contentType,
-            fileName: media.fileName,
-            kind: media.kind === "sticker" ? "unknown" : (media.kind ?? "unknown"),
-          });
-          const baseMsgType = resolveMatrixMsgType(media.contentType, media.fileName);
-          const { useVoice } = resolveMatrixVoiceDecision({
-            wantsVoice: opts.audioAsVoice === true,
-            contentType: media.contentType,
-            fileName: media.fileName,
-          });
+          const durationMs =
+            media.kind === "audio" || media.kind === "video"
+              ? await readMediaDurationMs(media.buffer, media)
+              : undefined;
+          const baseMsgType = resolveMatrixMsgType(media.contentType);
+          const useVoice = opts.audioAsVoice === true && isVoiceMessageCompatibleAudio(media);
           const msgtype = useVoice ? MsgType.Audio : baseMsgType;
           const receiptKind: MessageReceiptPartKind = useVoice ? "voice" : "media";
           const imageInfo =
@@ -228,58 +191,43 @@ export async function sendMessageMatrix(
               : undefined;
           const [firstChunk, ...rest] = chunks;
           const captionMarkdown = useVoice ? "" : (firstChunk ?? "");
-          const content = buildMediaContent({
+          const content: MatrixMediaContent = {
             msgtype,
             body: useVoice ? "Voice message" : captionMarkdown || media.fileName || "(file)",
-            url: uploaded.url,
-            file: uploaded.file,
             filename: media.fileName,
-            mimetype: media.contentType,
-            size: media.buffer.byteLength,
-            durationMs,
-            relation,
-            isVoice: useVoice,
-            imageInfo,
-          });
-          await enrichMatrixFormattedContent({
-            client,
-            content,
-            markdown: captionMarkdown,
-            preparedBody: captionMarkdown === convertedText ? singleEventBody : undefined,
-            tableMode,
-          });
-          prepareContent(content, receiptKind);
-          const textChunks = useVoice ? chunks : rest;
-          const followupRelation = useVoice || threadId ? relation : undefined;
-          for (const chunk of textChunks) {
-            if (!chunk.trim()) {
-              continue;
-            }
-            const followup = buildTextContent(chunk, followupRelation);
-            await enrichMatrixFormattedContent({
-              client,
-              content: followup,
-              markdown: chunk,
-              preparedBody: chunk === convertedText ? singleEventBody : undefined,
-              tableMode,
-            });
-            prepareContent(followup, "text");
+            info: {
+              size: media.buffer.byteLength,
+              ...(media.contentType ? { mimetype: media.contentType } : {}),
+              ...imageInfo,
+              ...(typeof durationMs === "number" ? { duration: durationMs } : {}),
+            },
+          };
+          if (!uploaded.file && uploaded.url) {
+            content.url = uploaded.url;
           }
-        } else {
-          for (const chunk of chunks.length ? chunks : [""]) {
-            if (!chunk.trim()) {
-              continue;
-            }
-            const content = buildTextContent(chunk, relation);
-            await enrichMatrixFormattedContent({
-              client,
-              content,
-              markdown: chunk,
-              preparedBody: chunk === convertedText ? singleEventBody : undefined,
-              tableMode,
-            });
-            prepareContent(content, "text");
+          if (uploaded.file) {
+            content.file = uploaded.file;
           }
+          if (useVoice) {
+            content["org.matrix.msc3245.voice"] = {};
+            if (typeof durationMs === "number") {
+              content["org.matrix.msc1767.audio"] = {
+                duration: durationMs,
+              };
+            }
+          }
+          if (relation) {
+            content["m.relates_to"] = relation;
+          }
+          await prepareContent(content, receiptKind, captionMarkdown);
+          textChunks = useVoice ? chunks : rest;
+          textRelation = useVoice || threadId ? relation : undefined;
+        }
+        for (const chunk of textChunks) {
+          if (!chunk.trim()) {
+            continue;
+          }
+          await prepareContent(buildTextContent(chunk, textRelation), "text", chunk);
         }
         plannedEvents = durableIdentity
           ? createMatrixPlannedEvents({ identity: durableIdentity, events })
@@ -320,7 +268,6 @@ export async function sendMessageMatrix(
         if (!eventId) {
           continue;
         }
-        // Media captions and text follow-ups can intentionally have different reply relations.
         const eventReplyToId = resolveMatrixReplyToEventId(planned.content);
         const acceptedEvent: MatrixReceiptEvent = {
           messageId: eventId,
@@ -390,7 +337,7 @@ export async function sendPollMatrix(
         ? { ...pollContent, "m.relates_to": buildMatrixMessageRelation({ threadId }) }
         : { ...pollContent };
       pollPayload["m.mentions"] = mentions;
-      const eventId = await client.sendEvent(roomId, M_POLL_START, pollPayload);
+      const eventId = await client.sendEvent(roomId, ORG_POLL_START, pollPayload);
 
       return {
         eventId: eventId ?? "unknown",
@@ -403,29 +350,13 @@ export async function sendPollMatrix(
 export async function sendTypingMatrix(
   roomId: string,
   typing: boolean,
-  optsOrTimeoutMs?: number | MatrixClientResolveOpts,
-  client?: MatrixClient,
+  opts: MatrixClientResolveOpts = {},
 ): Promise<void> {
-  const opts =
-    typeof optsOrTimeoutMs === "number"
-      ? { timeoutMs: optsOrTimeoutMs, ...(client ? { client } : {}) }
-      : {
-          ...normalizeMatrixClientResolveOpts(optsOrTimeoutMs),
-          ...(client ? { client } : {}),
-        };
-  await withResolvedMatrixControlClient(
-    {
-      client: opts.client,
-      cfg: opts.cfg,
-      timeoutMs: opts.timeoutMs,
-      accountId: opts.accountId,
-    },
-    async (resolved) => {
-      const resolvedRoom = await resolveMatrixRoomId(resolved, roomId);
-      const resolvedTimeoutMs = typeof opts.timeoutMs === "number" ? opts.timeoutMs : 30_000;
-      await resolved.setTyping(resolvedRoom, typing, resolvedTimeoutMs);
-    },
-  );
+  await withResolvedMatrixControlClient(opts, async (resolved) => {
+    const resolvedRoom = await resolveMatrixRoomId(resolved, roomId);
+    const resolvedTimeoutMs = typeof opts.timeoutMs === "number" ? opts.timeoutMs : 30_000;
+    await resolved.setTyping(resolvedRoom, typing, resolvedTimeoutMs);
+  });
 }
 
 export async function sendReadReceiptMatrix(
@@ -454,7 +385,6 @@ export async function sendSingleTextMessageMatrix(
     msgtype?: MatrixTextMsgType;
     includeMentions?: boolean;
     extraContent?: MatrixExtraContentFields;
-    /** When true, marks the message as a live/streaming update (MSC4357). */
     live?: boolean;
   },
 ): Promise<MatrixSendResult> {
@@ -469,7 +399,6 @@ export async function sendSingleTextMessageMatrix(
   } = prepareMatrixSingleText(text.trimEnd(), {
     cfg: opts.cfg,
     accountId: opts.accountId,
-    preserveWhitespace: true,
   });
   if (!trimmedText.trim()) {
     throw new Error("Matrix single-message send requires text");
@@ -503,8 +432,6 @@ export async function sendSingleTextMessageMatrix(
         includeMentions: opts.includeMentions,
         tableMode,
       });
-      // MSC4357: mark the initial message as live so supporting clients start
-      // rendering a streaming animation immediately.
       if (opts.live) {
         (content as Record<string, unknown>)[MSC4357_LIVE_KEY] = {};
       }
@@ -540,7 +467,6 @@ export async function editMessageMatrix(
     msgtype?: MatrixTextMsgType;
     includeMentions?: boolean;
     extraContent?: MatrixExtraContentFields;
-    /** When true, marks the edit as a live/streaming update (MSC4357). */
     live?: boolean;
   },
 ): Promise<string> {
@@ -557,7 +483,6 @@ export async function editMessageMatrix(
       const { convertedText, preparedBody, tableMode } = prepareMatrixSingleText(newText, {
         cfg,
         accountId: opts.accountId,
-        preserveWhitespace: true,
       });
       const newContent = withMatrixExtraContentFields(
         buildTextContent(convertedText, undefined, {
@@ -595,15 +520,11 @@ export async function editMessageMatrix(
         event_id: originalEventId,
       };
       if (threadId) {
-        // Matrix applies m.new_content while preserving the original relation.
-        // Edits can update threaded events, but cannot add or move thread membership.
         if (resolvePreviousThreadId(previousEvent) !== threadId) {
           throw new Error("Matrix edit cannot add or change the original event thread relation.");
         }
       }
 
-      // Spread newContent into the outer event so clients that don't support
-      // m.new_content still see properly formatted text (with HTML).
       const content: Record<string, unknown> = {
         ...newContent,
         body: `* ${newContent.body}`,
@@ -617,10 +538,6 @@ export async function editMessageMatrix(
         content["m.mentions"] = replaceMentions;
       }
 
-      // MSC4357: mark in-progress edits so supporting clients can render a
-      // streaming animation. The marker is placed in both the outer content
-      // (for unencrypted rooms / server-side aggregation) and inside
-      // m.new_content (for E2EE rooms where only decrypted content is read).
       if (opts.live) {
         content[MSC4357_LIVE_KEY] = {};
         (content["m.new_content"] as Record<string, unknown>)[MSC4357_LIVE_KEY] = {};
@@ -636,15 +553,12 @@ export async function reactMatrixMessage(
   roomId: string,
   messageId: string,
   emoji: string,
-  opts?: MatrixClient | MatrixClientResolveOpts,
+  opts: MatrixClientResolveOpts = {},
 ): Promise<void> {
-  const clientOpts = normalizeMatrixClientResolveOpts(opts);
   await withResolvedMatrixSendClient(
     {
-      client: clientOpts.client,
-      cfg: clientOpts.cfg,
-      timeoutMs: clientOpts.timeoutMs,
-      accountId: clientOpts.accountId ?? undefined,
+      ...opts,
+      accountId: opts.accountId ?? undefined,
     },
     async (resolved) => {
       const resolvedRoom = await resolveMatrixRoomId(resolved, roomId);

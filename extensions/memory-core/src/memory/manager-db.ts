@@ -1,4 +1,3 @@
-// Memory Core plugin module implements manager db behavior.
 import type { Dirent, Stats } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -6,32 +5,29 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   closeMemorySqliteWalMaintenance,
   configureMemorySqliteWalMaintenance,
-  dropMemoryPathFtsTriggers,
-  ensureMemoryChunkProvenance,
-  ensureMemoryIndexSchema,
-  ensureMemoryRecallMetadataSchema,
-  ensureMemoryPathFtsTriggers,
+  isPostgresSqlConnection,
   loadSqliteVecExtension,
-  MEMORY_INDEX_CHUNK_RECALL_METADATA_TABLE,
-  MEMORY_INDEX_PATHS_FTS_TABLE,
   MEMORY_INDEX_DERIVED_TABLES,
   MEMORY_INDEX_STATE_TABLE,
   MEMORY_INDEX_VECTOR_TABLE,
   openOpenClawAgentDatabaseReadOnly,
 } from "openclaw/plugin-sdk/memory-core-host-engine-storage";
+import { resolveRuntimeWorkerUrl } from "openclaw/plugin-sdk/process-runtime";
 import {
+  openOpenClawAgentSqliteWorkerStoreV2,
   openNodeSqliteDatabase,
+  retireSqliteDatabaseAdmissionForPath,
   runSqliteImmediateTransactionSync,
+  tableExists as admittedTableExists,
 } from "openclaw/plugin-sdk/sqlite-runtime";
 import { withMemoryWorkspaceLock } from "../memory-workspace-lock.js";
-import { withMemoryIndexPublishGeneration } from "./manager-index-generation-lease.js";
+import { memoryCpuProcessEntrypoints } from "./manager-cpu-entrypoints.js";
+import { MEMORY_INDEX_STATE_ID, readMemoryDatabaseRevision } from "./manager-db-kernel.js";
+import { withMemoryIndexGeneration } from "./manager-index-generation-lease.js";
+import type { MemoryPublicationOperations } from "./manager-publication-task.js";
 import { waitForMemoryReindexLock } from "./manager-reindex-lock.js";
-import { markMemoryVectorIndexClean } from "./manager-vector-rebuild-state.js";
 
-const MEMORY_REINDEX_SCHEMA = "memory_reindex";
-const MEMORY_INDEX_STATE_ID = 1;
 const MEMORY_DATABASE_FILE_SUFFIXES = ["", "-wal", "-shm", "-journal"] as const;
-const MEMORY_REINDEX_ENTRY_SUFFIXES = ["-wal", "-shm", "-journal", ""] as const;
 const MEMORY_REINDEX_UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const MEMORY_REINDEX_ORPHAN_MIN_AGE_MS = 24 * 60 * 60_000;
@@ -40,20 +36,14 @@ function resolveMemoryReindexBaseName(
   databaseBaseName: string,
   entryName: string,
 ): string | undefined {
-  for (const suffix of MEMORY_REINDEX_ENTRY_SUFFIXES) {
-    if (!entryName.endsWith(suffix)) {
-      continue;
-    }
-    const baseName = entryName.slice(0, entryName.length - suffix.length);
-    const prefix = `${databaseBaseName}.memory-reindex-`;
-    if (
-      baseName.startsWith(prefix) &&
-      MEMORY_REINDEX_UUID_PATTERN.test(baseName.slice(prefix.length))
-    ) {
-      return baseName;
-    }
-  }
-  return undefined;
+  const matchedSuffix =
+    MEMORY_DATABASE_FILE_SUFFIXES.find((suffix) => suffix && entryName.endsWith(suffix)) ?? "";
+  const baseName = entryName.slice(0, entryName.length - matchedSuffix.length);
+  const prefix = `${databaseBaseName}.memory-reindex-`;
+  return baseName.startsWith(prefix) &&
+    MEMORY_REINDEX_UUID_PATTERN.test(baseName.slice(prefix.length))
+    ? baseName
+    : undefined;
 }
 
 async function isRegularFile(filePath: string): Promise<boolean> {
@@ -62,22 +52,6 @@ async function isRegularFile(filePath: string): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-function tableExists(db: DatabaseSync, schema: string, tableName: string): boolean {
-  const row = db
-    .prepare(`SELECT 1 AS ok FROM ${schema}.sqlite_master WHERE type = 'table' AND name = ?`)
-    .get(tableName) as { ok?: unknown } | undefined;
-  return row?.ok === 1;
-}
-
-export { tableExists as memoryDatabaseTableExists };
-
-function readTableSql(db: DatabaseSync, schema: string, tableName: string): string | null {
-  const row = db
-    .prepare(`SELECT sql FROM ${schema}.sqlite_master WHERE type = 'table' AND name = ?`)
-    .get(tableName) as { sql?: unknown } | undefined;
-  return typeof row?.sql === "string" && row.sql.trim() ? row.sql : null;
 }
 
 function hasSqliteVecExtension(db: DatabaseSync): boolean {
@@ -91,21 +65,49 @@ function hasSqliteVecExtension(db: DatabaseSync): boolean {
   }
 }
 
-export function readMemoryDatabaseRevision(db: DatabaseSync): number {
-  const row = db
-    .prepare("SELECT revision FROM memory_index_state WHERE id = ?")
-    .get(MEMORY_INDEX_STATE_ID) as { revision?: unknown } | undefined;
-  if (typeof row?.revision !== "number" || !Number.isSafeInteger(row.revision)) {
-    throw new Error("Memory index revision is missing or invalid");
+export async function resetPostgresMemoryDatabase(params: {
+  agentId: string;
+  dbPath: string;
+  workspaceDir: string;
+}): Promise<boolean> {
+  const lock = await waitForMemoryReindexLock(params.dbPath);
+  try {
+    return await withMemoryWorkspaceLock(params.workspaceDir, () =>
+      withMemoryIndexGeneration(params.dbPath, "write", async () => {
+        const worker = await openOpenClawAgentSqliteWorkerStoreV2<MemoryPublicationOperations>(
+          { agentId: params.agentId, path: params.dbPath },
+          { version: 2, assertCurrent() {} },
+          {
+            moduleUrl: resolveRuntimeWorkerUrl(memoryCpuProcessEntrypoints.publication),
+            input: { kind: "agent" },
+          },
+        );
+        try {
+          const receipt = await worker.executeExisting(
+            { type: "database.reset", input: undefined },
+            () => {},
+          );
+          if (!receipt) {
+            return false;
+          }
+          const result = receipt.value;
+          if (!result.ok) {
+            throw Object.assign(new Error(result.error.message), result.error, {
+              entered: result.entered,
+              committed: result.committed,
+            });
+          }
+          return result.value;
+        } finally {
+          await worker.close();
+        }
+      }),
+    );
+  } finally {
+    await lock.release();
   }
-  return row.revision;
 }
 
-export class MemoryIndexRevisionConflictError extends Error {
-  override name = "MemoryIndexRevisionConflictError";
-}
-
-/** Reset derived content without replacing the shared agent database or its schema. */
 export async function resetMemoryDatabase(params: {
   targetDb: DatabaseSync;
   dbPath: string;
@@ -116,8 +118,8 @@ export async function resetMemoryDatabase(params: {
   const lock = await waitForMemoryReindexLock(params.dbPath);
   try {
     return await withMemoryWorkspaceLock(params.workspaceDir, async () =>
-      withMemoryIndexPublishGeneration(params.dbPath, async () => {
-        if (tableExists(db, "main", MEMORY_INDEX_VECTOR_TABLE) && !hasSqliteVecExtension(db)) {
+      withMemoryIndexGeneration(params.dbPath, "write", async () => {
+        if (admittedTableExists(db, MEMORY_INDEX_VECTOR_TABLE) && !hasSqliteVecExtension(db)) {
           const loaded = await loadSqliteVecExtension({
             db,
             extensionPath: params.vectorExtensionPath,
@@ -130,7 +132,7 @@ export async function resetMemoryDatabase(params: {
         }
         return runSqliteImmediateTransactionSync(db, () => {
           const tables = MEMORY_INDEX_DERIVED_TABLES.filter((table) =>
-            tableExists(db, "main", table),
+            admittedTableExists(db, table),
           );
           if (
             !tables.some(
@@ -151,8 +153,6 @@ export async function resetMemoryDatabase(params: {
                 // SAFETY: SQLite's catalog has text type/name/sql; the query excludes null SQL.
                 .all(table) as Array<{ type: string; name: string; sql: string }>,
           );
-          // Drop triggers before their targets; recreate every table before its indexes/triggers.
-          // Keeping exact FTS/vector definitions also protects already-open manager handles.
           for (const entry of schema.filter((candidate) => candidate.type === "trigger")) {
             db.exec(`DROP TRIGGER "${entry.name.replaceAll('"', '""')}"`);
           }
@@ -164,7 +164,6 @@ export async function resetMemoryDatabase(params: {
               db.exec(entry.sql);
             }
           }
-          // Missing metadata requests a rebuild; never reuse an old revision (ABA).
           db.prepare(`INSERT INTO ${MEMORY_INDEX_STATE_TABLE} (id, revision) VALUES (?, ?)`).run(
             MEMORY_INDEX_STATE_ID,
             revision + 1,
@@ -178,165 +177,15 @@ export async function resetMemoryDatabase(params: {
   }
 }
 
-function replaceVirtualTable(params: {
-  db: DatabaseSync;
-  tableName: "memory_index_chunks_fts" | "memory_index_chunks_vec";
-  columns: string;
-  ignoreDropErrorWhenSourceMissing?: boolean;
-}): void {
-  const { db, tableName, columns } = params;
-  const createSql = readTableSql(db, MEMORY_REINDEX_SCHEMA, tableName);
-  if (!createSql) {
-    try {
-      db.exec(`DROP TABLE IF EXISTS main.${tableName}`);
-    } catch (err) {
-      if (!params.ignoreDropErrorWhenSourceMissing) {
-        throw err;
-      }
-    }
-    return;
-  }
-  db.exec(`DROP TABLE IF EXISTS main.${tableName}`);
-  db.exec(createSql);
-  db.exec(
-    `INSERT INTO main.${tableName} (${columns}) ` +
-      `SELECT ${columns} FROM ${MEMORY_REINDEX_SCHEMA}.${tableName}`,
-  );
-}
-
-function replaceMemoryPathFtsTable(db: DatabaseSync): void {
-  const createSql = readTableSql(db, MEMORY_REINDEX_SCHEMA, MEMORY_INDEX_PATHS_FTS_TABLE);
-  db.exec(`DROP TABLE IF EXISTS main.${MEMORY_INDEX_PATHS_FTS_TABLE}`);
-  if (!createSql) {
-    return;
-  }
-  db.exec(createSql);
-  // Bulk publication already suspends row triggers. Rebuild from the copied
-  // stable source ids so later singleton deletes remain direct rowid lookups.
-  db.exec(
-    `INSERT INTO main.${MEMORY_INDEX_PATHS_FTS_TABLE} (rowid, path, source) ` +
-      `SELECT id, path, source FROM main.memory_index_sources`,
-  );
-}
-
-/** The native publication owner receives prepared connection and source facts. */
-type MemoryDatabasePublication = {
-  targetDb: DatabaseSync;
-  sourcePath: string;
-  metaKey: string;
-  expectedRevision: number;
-  onBegin?: () => void;
-  withCommit?: (commit: () => void) => void;
-  vectorIndexComplete?: boolean;
-};
-
-/** The admitted connection owns ATTACH, atomic replacement, COMMIT and DETACH. */
-export function publishMemoryDatabaseTables(params: MemoryDatabasePublication): void {
-  ensureMemoryRecallMetadataSchema(params.targetDb);
-  // Existing pre-provenance databases need this before the publication writes it.
-  ensureMemoryChunkProvenance(params.targetDb);
-  // Admission precedes ATTACH; no shadow attachment or transaction crosses an await.
-  params.targetDb.prepare(`ATTACH DATABASE ? AS ${MEMORY_REINDEX_SCHEMA}`).run(params.sourcePath);
-  try {
-    runSqliteImmediateTransactionSync(
-      params.targetDb,
-      () => {
-        params.onBegin?.();
-        const liveRevision = readMemoryDatabaseRevision(params.targetDb);
-        if (liveRevision !== params.expectedRevision) {
-          throw new MemoryIndexRevisionConflictError(
-            `Memory index changed while full reindex was building ` +
-              `(expected revision ${params.expectedRevision}, found ${liveRevision}); retry the full reindex.`,
-          );
-        }
-        const publishesPathFts = tableExists(
-          params.targetDb,
-          MEMORY_REINDEX_SCHEMA,
-          MEMORY_INDEX_PATHS_FTS_TABLE,
-        );
-        // Bulk source replacement must not fire one FTS5 scan per old row.
-        // Restore the schema-owned triggers only after the derived table is replaced.
-        dropMemoryPathFtsTriggers(params.targetDb);
-        params.targetDb
-          .prepare("DELETE FROM main.memory_index_meta WHERE key = ?")
-          .run(params.metaKey);
-        params.targetDb
-          .prepare(
-            `INSERT INTO main.memory_index_meta (key, value)
-           SELECT key, value FROM ${MEMORY_REINDEX_SCHEMA}.memory_index_meta WHERE key = ?`,
-          )
-          .run(params.metaKey);
-
-        params.targetDb.exec(`
-        DELETE FROM main.memory_index_sources;
-        INSERT INTO main.memory_index_sources (id, path, source, hash, mtime, size)
-        SELECT id, path, source, hash, mtime, size
-        FROM ${MEMORY_REINDEX_SCHEMA}.memory_index_sources;
-
-        DELETE FROM main.memory_index_chunks;
-        INSERT INTO main.memory_index_chunks (
-          id, path, source, start_line, end_line, hash, model, text, embedding, updated_at
-        )
-        SELECT
-          id, path, source, start_line, end_line, hash, model, text, embedding, updated_at
-        FROM ${MEMORY_REINDEX_SCHEMA}.memory_index_chunks;
-
-        DELETE FROM main.${MEMORY_INDEX_CHUNK_RECALL_METADATA_TABLE};
-        INSERT INTO main.${MEMORY_INDEX_CHUNK_RECALL_METADATA_TABLE} (
-          chunk_id, importance, triggers, project_key
-        )
-        SELECT chunk_id, importance, triggers, project_key
-        FROM ${MEMORY_REINDEX_SCHEMA}.${MEMORY_INDEX_CHUNK_RECALL_METADATA_TABLE};
-
-        DELETE FROM main.memory_index_chunk_provenance;
-        INSERT INTO main.memory_index_chunk_provenance (
-          chunk_id, origin_class, session_kind, observed_at, supersedes_key
-        )
-        SELECT chunk_id, origin_class, session_kind, observed_at, supersedes_key
-        FROM ${MEMORY_REINDEX_SCHEMA}.memory_index_chunk_provenance;
-      `);
-
-        replaceVirtualTable({
-          db: params.targetDb,
-          tableName: "memory_index_chunks_fts",
-          columns: "text, id, path, source, model, start_line, end_line",
-        });
-        replaceMemoryPathFtsTable(params.targetDb);
-        if (publishesPathFts) {
-          ensureMemoryPathFtsTriggers(params.targetDb);
-        }
-        replaceVirtualTable({
-          db: params.targetDb,
-          tableName: "memory_index_chunks_vec",
-          columns: "id, embedding",
-          // A vector-disabled connection may not have sqlite-vec loaded and cannot
-          // drop an old virtual table. Missing vector metadata forces a strict
-          // rebuild before that table can be queried again.
-          ignoreDropErrorWhenSourceMissing: true,
-        });
-        if (params.vectorIndexComplete) {
-          markMemoryVectorIndexClean(params.targetDb);
-        }
-      },
-      { withCommit: params.withCommit },
-    );
-  } finally {
-    params.targetDb.exec(`DETACH DATABASE ${MEMORY_REINDEX_SCHEMA}`);
-  }
-}
-
-/** Remove one closed shadow memory database and its journal-mode sidecars. */
 export async function removeMemoryDatabaseFiles(dbPath: string): Promise<void> {
+  retireSqliteDatabaseAdmissionForPath(dbPath);
   for (const suffix of MEMORY_DATABASE_FILE_SUFFIXES) {
     await fs.rm(`${dbPath}${suffix}`, { force: true });
   }
 }
 
-/** Remove crash-left shadows while the caller owns the reindex lease. */
-export async function cleanupAgedMemoryReindexTempFiles(
-  dbPath: string,
-  nowMs = Date.now(),
-): Promise<void> {
+export async function cleanupAgedMemoryReindexTempFiles(dbPath: string): Promise<void> {
+  const nowMs = Date.now();
   if (!(await isRegularFile(dbPath))) {
     return;
   }
@@ -364,19 +213,18 @@ export async function cleanupAgedMemoryReindexTempFiles(
     const filePaths = MEMORY_DATABASE_FILE_SUFFIXES.map((suffix) =>
       path.join(dir, `${shadowBaseName}${suffix}`),
     );
-    const stats: Stats[] = [];
-    let hasUnknownFileState = false;
+    let stats: Stats[] | undefined = [];
     for (const filePath of filePaths) {
       try {
         stats.push(await fs.stat(filePath));
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-          hasUnknownFileState = true;
+          stats = undefined;
           break;
         }
       }
     }
-    if (hasUnknownFileState || stats.length === 0) {
+    if (!stats?.length) {
       continue;
     }
     if (nowMs - Math.max(...stats.map((stat) => stat.mtimeMs)) < MEMORY_REINDEX_ORPHAN_MIN_AGE_MS) {
@@ -413,24 +261,19 @@ export function openMemoryDatabaseAtPath(
 }
 
 function openUninitializedMemoryDatabase(allowExtension: boolean) {
-  const database = openNodeSqliteDatabase(":memory:", { allowExtension });
-  try {
-    ensureMemoryIndexSchema({ cacheEnabled: true, db: database, ftsEnabled: true });
-    database.exec("PRAGMA query_only = ON");
-    return { db: database, release: () => database.close() };
-  } catch (error) {
-    database.close();
-    throw error;
-  }
+  const database = openNodeSqliteDatabase(":memory:", { readOnly: true, allowExtension });
+  return { db: database, release: () => database.close(), hasIndex: false };
 }
 
-/** Open an existing memory index through the agent database query-only owner. */
 export function openMemoryDatabaseReadOnlyAtPath(
   dbPath: string,
   allowExtension: boolean,
   agentId: string,
 ) {
-  const opened = openOpenClawAgentDatabaseReadOnly({ agentId, path: dbPath }, { allowExtension });
+  const opened = openOpenClawAgentDatabaseReadOnly(
+    { agentId, path: dbPath },
+    { allowExtension, lifecycle: "agent" },
+  );
   if (!opened.found) {
     if (opened.reason === "database-missing") {
       return openUninitializedMemoryDatabase(allowExtension);
@@ -438,11 +281,16 @@ export function openMemoryDatabaseReadOnlyAtPath(
     throw new Error(`Memory index database schema is missing: ${dbPath}`);
   }
   const { database } = opened;
-  if (!tableExists(database.db, "main", MEMORY_INDEX_STATE_TABLE)) {
+  const db = database.db;
+  if (!admittedTableExists(db, MEMORY_INDEX_STATE_TABLE)) {
     database.close();
     return openUninitializedMemoryDatabase(allowExtension);
   }
-  return { db: database.db, release: database.close };
+  if (isPostgresSqlConnection(db)) {
+    database.close();
+    throw new Error("PostgreSQL memory reads require the asynchronous worker API.");
+  }
+  return { db, release: database.close, hasIndex: true };
 }
 
 export function closeMemoryDatabase(db: DatabaseSync): void {

@@ -1,7 +1,6 @@
 import Foundation
 import OpenClawProtocol
 
-/// Coordinates a negotiated voice replacement; the call owner retains audio and transcript lifetimes.
 @MainActor
 public final class RealtimeTalkVoiceSelection {
     public private(set) var selectedVoice: String?
@@ -55,8 +54,7 @@ public final class RealtimeTalkVoiceSelection {
     public func handle(_ event: EventFrame) {
         guard self.active, self.isCurrent(self), event.event == "talk.voice.change",
               let payload = event.payload,
-              let data = try? JSONEncoder().encode(payload),
-              let change = try? JSONDecoder().decode(TalkVoiceChangeEvent.self, from: data),
+              let change = try? GatewayPayloadDecoding.decode(payload, as: TalkVoiceChangeEvent.self),
               change.sessionkey == self.sessionKey,
               !change.changeid.isEmpty, !change.voicesessionid.isEmpty, !change.voice.isEmpty,
               let phase = change.phase.value as? String
@@ -129,7 +127,6 @@ public final class RealtimeTalkVoiceSelection {
         } catch {
             self.cancelChange(change, error: error)
             await change.cancellation?.value
-            // Closing first keeps the Gateway's replacement classification alive during teardown.
             try? await self.complete(TalkVoiceCompleteParams(
                 changeid: event.changeid,
                 voicesessionid: replacementID,

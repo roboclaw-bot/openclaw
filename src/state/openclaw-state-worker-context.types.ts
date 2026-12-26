@@ -4,8 +4,13 @@ import type {
   OpenClawStateDatabaseReadAdmission,
 } from "./openclaw-state-db-async-lifecycle.js";
 
-export type OpenClawStateWorkerContext = SqliteWorkerStateContext & {
+export type OpenClawStateWorkerContext = Omit<SqliteWorkerStateContext, "environment"> & {
+  environment: {
+    OPENCLAW_STATE_DIR: string;
+    OPENCLAW_SUPERVISOR_MODE?: "external";
+  };
   admission: OpenClawStateDatabaseReadAdmission;
-  /** Host-only ownership; worker messages carry only a per-job coordinator delegate. */
+  assertPublicationCurrent?: () => void;
+  runInCapturedSchemaScope?: <T>(operation: () => T) => T;
   maintenanceScope?: OpenClawDatabaseMaintenanceScope;
 };

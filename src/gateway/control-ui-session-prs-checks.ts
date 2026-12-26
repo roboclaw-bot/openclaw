@@ -6,11 +6,7 @@ import type {
   ControlUiSessionPullRequestCheckDetails,
   ControlUiSessionPullRequestCheckStep,
 } from "./control-ui-contract.js";
-import {
-  ControlUiGitHubError,
-  fetchGitHubJson,
-  GITHUB_API_ORIGIN,
-} from "./control-ui-github-api.js";
+import { gitHubPublicApi, type ControlUiGitHubError } from "./github-public-api.js";
 
 const FAILING_CHECK_CONCLUSIONS = new Set([
   "failure",
@@ -21,7 +17,6 @@ const FAILING_CHECK_CONCLUSIONS = new Set([
 ]);
 const PAGE_SIZE = 100;
 const MAX_PAGES = 10;
-// Check and Actions metadata repeat verbose output/application/repository objects.
 const PAGE_BYTES = 1024 * 1024;
 const MAX_ACTIONS_SUITES = 20;
 const MAX_STEPS = 200;
@@ -29,7 +24,7 @@ const MAX_STEPS = 200;
 export type SessionPullRequestCheckTarget = Pick<
   ControlUiSessionPullRequestCheckDetails,
   "owner" | "repo" | "number" | "headSha"
->;
+> & { apiBaseUrl: string; host: string };
 export type GitHubCheckRequest = (url: string, maxBytes?: number) => Promise<unknown>;
 
 function sessionPullRequestCheckState(
@@ -48,20 +43,20 @@ function sessionPullRequestCheckState(
 export function sessionPullRequestRepositoryApiUrl(target: {
   owner: string;
   repo: string;
+  apiBaseUrl: string;
 }): string {
-  return `${GITHUB_API_ORIGIN}/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}`;
+  return `${target.apiBaseUrl}/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}`;
 }
 
 function incomplete(): ControlUiGitHubError {
-  return new ControlUiGitHubError(
+  return new gitHubPublicApi.ControlUiGitHubError(
     502,
     "GitHub CI details were incomplete or changed while loading",
   );
 }
 
-/** One bounded pagination owner serves both the compact rollup and on-demand detail. */
 async function fetchSessionPullRequestCheckRuns(
-  target: { owner: string; repo: string; headSha: string },
+  target: { owner: string; repo: string; headSha: string; apiBaseUrl: string },
   request: GitHubCheckRequest,
 ): Promise<Record<string, unknown>[]> {
   return fetchPages(
@@ -114,17 +109,13 @@ async function fetchPages(
 }
 
 export async function fetchSessionPullRequestCheckRollup(
-  item: { owner: string; repo: string; headSha?: string },
-  fetchImpl: typeof fetch,
-  token?: string,
+  item: { owner: string; repo: string; headSha?: string; apiBaseUrl: string },
+  request: GitHubCheckRequest,
 ): Promise<ControlUiSessionPullRequest["checks"]> {
   if (!item.headSha || !/^[0-9a-f]{40}$/i.test(item.headSha)) {
     return undefined;
   }
-  const runs = await fetchSessionPullRequestCheckRuns(
-    { ...item, headSha: item.headSha },
-    (url, maxBytes) => fetchGitHubJson(url, fetchImpl, token, maxBytes),
-  );
+  const runs = await fetchSessionPullRequestCheckRuns({ ...item, headSha: item.headSha }, request);
   if (runs.length === 0) {
     return undefined;
   }
@@ -175,12 +166,8 @@ function safeCheckLink(value: unknown): string | undefined {
   if (typeof value !== "string" || value.length > 2048) {
     return undefined;
   }
-  try {
-    const url = new URL(value);
-    return url.protocol === "https:" && !url.username && !url.password ? url.href : undefined;
-  } catch {
-    return undefined;
-  }
+  const url = URL.parse(value);
+  return url?.protocol === "https:" && !url.username && !url.password ? url.href : undefined;
 }
 
 type ParsedCheck = { check: ControlUiSessionPullRequestCheck; suiteId?: number };
@@ -255,7 +242,6 @@ async function loadSuiteJobs(
     "workflow_runs",
     request,
   );
-  // A suite belongs to a single workflow run. Never guess using a check name or numeric ID.
   if (
     runs.length !== 1 ||
     runs[0]?.check_suite_id !== suiteId ||
@@ -265,8 +251,6 @@ async function loadSuiteJobs(
   }
   const runId = positiveId(runs[0].id);
   const attempt = runs[0].run_attempt === undefined ? undefined : positiveId(runs[0].run_attempt);
-  // "all" includes successful jobs retained from earlier attempts of a failed-job-only rerun.
-  // Only jobs whose documented check_run_url matches the current check inventory can join.
   const jobs = await fetchPages(`${base}/actions/runs/${runId}/jobs?filter=all`, "jobs", request);
   const wanted = new Map(
     checks
@@ -303,7 +287,7 @@ async function loadSuiteJobs(
       conclusion: verdict,
       state: sessionPullRequestCheckState(status, verdict),
       ...timing(job),
-      detailsUrl: `https://github.com/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/actions/runs/${runId}/job/${jobId}`,
+      detailsUrl: `https://${target.host}/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/actions/runs/${runId}/job/${jobId}`,
       steps: parseSteps(job.steps ?? []),
     });
   }
@@ -313,19 +297,17 @@ async function loadSuiteJobs(
   return result;
 }
 
-/** Checks remain useful when Actions permissions, history, or the bounded detail budget fail. */
 export async function fetchSessionPullRequestCheckDetails(
   target: SessionPullRequestCheckTarget,
   request: GitHubCheckRequest,
 ): Promise<{ checks: ControlUiSessionPullRequestCheck[]; error?: unknown }> {
   const rows = parseChecks(await fetchSessionPullRequestCheckRuns(target, request), target);
   const priority = { failed: 0, running: 1, passed: 2, skipped: 3 };
-  const orderedRows = rows.toSorted(
-    (a, b) =>
-      priority[a.check.state] - priority[b.check.state] ||
-      a.check.name.localeCompare(b.check.name) ||
-      a.check.id - b.check.id,
-  );
+  const compareChecks = (
+    a: ControlUiSessionPullRequestCheck,
+    b: ControlUiSessionPullRequestCheck,
+  ) => priority[a.state] - priority[b.state] || a.name.localeCompare(b.name) || a.id - b.id;
+  const orderedRows = rows.toSorted((a, b) => compareChecks(a.check, b.check));
   const suites = [
     ...new Set(
       orderedRows
@@ -346,36 +328,19 @@ export async function fetchSessionPullRequestCheckDetails(
       }
     } catch (failure) {
       error = failure;
-      // The API boundary owns cooldown. Do not repeatedly enter it for the rest of the suites.
-      if (failure instanceof ControlUiGitHubError && failure.statusCode === 429) {
+      if (failure instanceof gitHubPublicApi.ControlUiGitHubError && failure.statusCode === 429) {
         break;
       }
     }
   }
   if (suites.length > MAX_ACTIONS_SUITES && !error) {
-    error = new ControlUiGitHubError(
+    error = new gitHubPublicApi.ControlUiGitHubError(
       502,
       "Some Actions steps exceeded the CI detail limit; open the job on GitHub",
     );
   }
-  if (suites.length > 0 && !error) {
-    const latest = parseChecks(await fetchSessionPullRequestCheckRuns(target, request), target);
-    const identity = (values: ParsedCheck[]) =>
-      values
-        .map(({ check, suiteId }) => `${check.id}:${suiteId ?? ""}`)
-        .toSorted()
-        .join(",");
-    if (identity(latest) !== identity(rows)) {
-      throw new ControlUiGitHubError(409, "CI jobs were rerun while loading; reopen CI details");
-    }
-  }
   return {
-    checks: orderedRows
-      .map(({ check }) => details.get(check.id) ?? check)
-      .toSorted(
-        (a, b) =>
-          priority[a.state] - priority[b.state] || a.name.localeCompare(b.name) || a.id - b.id,
-      ),
+    checks: orderedRows.map(({ check }) => details.get(check.id) ?? check).toSorted(compareChecks),
     error,
   };
 }
