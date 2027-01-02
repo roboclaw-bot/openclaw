@@ -1,0 +1,67 @@
+name: Offline Stop reconnect proof
+on:
+  push:
+    branches: [proof/offline-stop-queue-recovery]
+    paths: [.github/workflows/proof-offline-stop.yml]
+permissions:
+  contents: read
+jobs:
+  reconnect:
+    if: github.repository == 'roboclaw-bot/openclaw'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      SOURCE_SHA: aa3e739b90df10fc653ca2acf957f646bea41d95
+      OPENCLAW_UI_E2E_SKIP_REAL_GATEWAY: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: openclaw/openclaw
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Verify source
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: "24.24.0"
+          package-manager-cache: false
+      - name: Install frozen dependencies
+        run: |
+          npm install --global pnpm@12.15.0 --ignore-scripts
+          pnpm install --frozen-lockfile
+      - name: Install Chromium
+        uses: ./.github/actions/setup-playwright-chromium
+        with:
+          cache-mode: "off"
+      - name: Run the saved and unconfirmed reconnect cases
+        run: |
+          node scripts/run-vitest.mjs run --config test/vitest/vitest.ui-e2e.config.ts --configLoader runner \
+            ui/src/e2e/chat-run-lifecycle.e2e.test.ts \
+            --testNamePattern='replays the exact-run Stop and keeps the (saved|unconfirmed) follow-up paused after reconnect' \
+            --reporter=verbose --reporter=json --outputFile="$RUNNER_TEMP/offline-stop-results.json"
+      - name: Verify both cases ran and record their outcomes
+        if: ${{ !cancelled() }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, writeFileSync } from 'node:fs';
+          const base = process.env.RUNNER_TEMP;
+          const results = JSON.parse(readFileSync(base + '/offline-stop-results.json', 'utf8'));
+          const all = results.testResults.flatMap(file => file.assertionResults);
+          const cases = ['saved','unconfirmed'].map(kind => {
+            const name = 'replays the exact-run Stop and keeps the ' + kind + ' follow-up paused after reconnect';
+            const matches = all.filter(test => test.title === name);
+            return { name, status: matches.length === 1 ? matches[0].status : 'missing or duplicated' };
+          });
+          const summary = { source: process.env.SOURCE_SHA, run: process.env.GITHUB_RUN_ID, cases };
+          writeFileSync(base + '/offline-stop-summary.json', JSON.stringify(summary, null, 2));
+          console.log(summary);
+          if (!cases.every(test => test.status === 'passed')) process.exitCode = 1;
+          NODE
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: offline-stop-summary
+          path: ${{ runner.temp }}/offline-stop-summary.json
+          if-no-files-found: warn
+          retention-days: 3
