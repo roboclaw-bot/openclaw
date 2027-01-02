@@ -53,7 +53,9 @@ jobs:
             const matches = all.filter(test => test.title === name);
             return { name, status: matches.length === 1 ? matches[0].status : 'missing or duplicated' };
           });
-          const summary = { source: process.env.SOURCE_SHA, run: process.env.GITHUB_RUN_ID, cases };
+          const { execFileSync } = await import("node:child_process");
+          const testBlob = execFileSync("git", ["rev-parse", "HEAD:ui/src/e2e/chat-run-lifecycle.e2e.test.ts"], { encoding: "utf8" }).trim();
+          const summary = { source: process.env.SOURCE_SHA, testBlob, run: process.env.GITHUB_RUN_ID, cases };
           writeFileSync(base + '/offline-stop-summary.json', JSON.stringify(summary, null, 2));
           console.log(summary);
           if (!cases.every(test => test.status === 'passed')) process.exitCode = 1;
